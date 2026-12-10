@@ -132,6 +132,7 @@ type accountView struct {
 	HasCookie bool   `json:"hasCookie"`
 	HasToken  bool   `json:"hasToken"`
 	State     string `json:"state"`
+	CPA       bool   `json:"inCpa"`
 	Error     string `json:"error,omitempty"`
 	FetchedAt int64  `json:"fetchedAt"`
 }
@@ -399,6 +400,60 @@ func fetchAccount(e poolEntry) accountView {
 	return v
 }
 
+// callHost 调宿主 API（如 host.auth.list）；未接宿主时返回 nil
+func callHost(method string, payload []byte) map[string]any {
+	if !hostReady {
+		return nil
+	}
+	cMethod := C.CString(method)
+	defer C.free(unsafe.Pointer(cMethod))
+	var response C.cliproxy_buffer
+	var req *C.uint8_t
+	if len(payload) > 0 {
+		req = (*C.uint8_t)(C.CBytes(payload))
+		defer C.free(unsafe.Pointer(req))
+	}
+	rc := C.call_host_api(cMethod, req, C.size_t(len(payload)), &response)
+	if rc != 0 || response.ptr == nil {
+		return nil
+	}
+	defer C.free_host_buffer(response.ptr, response.len)
+	raw := C.GoBytes(unsafe.Pointer(response.ptr), C.int(response.len))
+	var env struct {
+		OK     bool           `json:"ok"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil
+	}
+	return env.Result
+}
+
+// cpaCredentialNames 取 CPA 侧凭证名，用于标记"已同步 / 未同步"
+func cpaCredentialNames() map[string]bool {
+	out := map[string]bool{}
+	res := callHost("host.auth.list", []byte("{}"))
+	if res == nil {
+		return out
+	}
+	arr, _ := res["files"].([]any)
+	if arr == nil {
+		arr, _ = res["Files"].([]any)
+	}
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, k := range []string{"name", "Name", "id", "ID"} {
+			if v, ok := m[k].(string); ok && v != "" {
+				out[v] = true
+			}
+		}
+	}
+	return out
+}
+
 func buildSummary() summaryView {
 	mu.Lock()
 	defer mu.Unlock()
@@ -439,6 +494,17 @@ func buildSummary() summaryView {
 		}
 		return views[i].Username < views[j].Username
 	})
+	synced := cpaCredentialNames()
+	for i := range views {
+		key := "ms-" + strings.ToLower(strings.ReplaceAll(views[i].Username, " ", ""))
+		for name := range synced {
+			if strings.Contains(strings.ToLower(name), strings.ToLower(views[i].Username)) {
+				views[i].CPA = true
+				break
+			}
+		}
+		_ = key
+	}
 	for _, v := range views {
 		out.TotalBal += v.Balance
 		out.TotalEarn += v.TodayEarn
