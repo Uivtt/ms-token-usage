@@ -76,7 +76,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.3.0"
+	pluginVer  = "0.3.1"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -235,7 +235,9 @@ func metadataJSON() string {
 		`"Author":"Uivtt","GitHubRepository":"` + repoURL + `",` +
 		`"ConfigFields":[` +
 		`{"Name":"账号文件","Key":"accounts_file","Type":"string","Description":"mspool 导出 JSON 路径，留空用默认 ~/.cli-proxy-api/modelscope-accounts.json"},` +
-		`{"Name":"刷新秒数","Key":"refresh_seconds","Type":"number","Description":"额度缓存秒数，默认 60"}` +
+		`{"Name":"刷新秒数","Key":"refresh_seconds","Type":"number","Description":"额度缓存秒数，默认 60"},` +
+		`{"Name":"并发数","Key":"concurrency","Type":"number","Description":"并发采集账号数，默认 6"},` +
+		`{"Name":"自动续期","Key":"auto_refresh","Type":"bool","Description":"采集时对 cookie 失效的号自动重登一次"}` +
 		`]}`
 }
 
@@ -279,7 +281,7 @@ func handleMethod(method string, body []byte) ([]byte, error) {
 			`,"capabilities":{"management_api":true}}`)
 	case "management.register":
 		return okEnvelope(`{"resources":[` +
-			`{"Path":"/","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
+			`{"Path":"/panel","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
 			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"}` +
 			`]}`)
 	case "management.handle":
@@ -298,7 +300,7 @@ func handleManagement(req managementRequest) ([]byte, error) {
 	if i := strings.Index(path, "/v0/resource/plugins/"); i >= 0 {
 		path = strings.TrimPrefix(path[i:], "/v0/resource/plugins/"+pluginID)
 	}
-	if path == "" || path == "/" {
+	if path == "" || path == "/" || strings.Contains(path, "/panel") {
 		return jsonResource(200, "text/html; charset=utf-8", []byte(dashboardHTML()))
 	}
 	if strings.Contains(path, "/refreshall") {

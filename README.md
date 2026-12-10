@@ -81,6 +81,18 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.3.1 修正面板路由
+
+CPA 不接受 `Path: "/"` 作为资源路径（注册后菜单列表里没有它，访问 404）。
+面板改注册在 **`/panel`**：
+
+```
+/v0/resource/plugins/ms-token-usage/panel     ← 面板（HTML）
+/v0/resource/plugins/ms-token-usage/summary   ← JSON
+```
+
+配置项 schema 补齐 `concurrency` 与 `auto_refresh`。
+
 ## v0.3.0 配置与批量续期
 
 ```yaml
