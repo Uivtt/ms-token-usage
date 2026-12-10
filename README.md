@@ -81,8 +81,19 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.2.0 三项增强
+
+| 问题 | 处理 |
+|---|---|
+| **读不到模型** | 每个账号用其 `token` 调 `{base}/v1/models`，面板显示 **模型数 + 前 3 个模型名**；`tokenOk=false` 时提示"token 读不到模型" |
+| **不能续费凭证** | 每行有「续期」按钮 → `POST .../refresh?name=<账号>`，用 JSON 里的邮箱+密码走 RSA 登录，拿新 cookie 并**写回账号文件**（`0o600`），同时清缓存 |
+| **不支持 OAuth 凭证** | 通过 `host.auth.list` 读取 `account_type`，OAuth 凭证标 `OAuth` 徽标；OAuth 且无 cookie 时提示"需在 CPA 侧重新授权" |
+
+新增 JSON 字段：`modelCount / modelHint / tokenOk / oauth / needFix`。
+
 ## 已验证
 
 - `plugin.register` / `management.register` / `management.handle` 协议在本地用 C 宿主程序
   (`dlopen` + 直接调用导出符号) 跑通。
-- 用真实账号文件（3 个号）实测返回：余额 490、今日收益 580、今日消耗 9224。
+- 用真实账号文件实测：余额 326、今日收益 580、今日消耗 9220，**每个号 `modelCount=38`、`tokenOk=true`**。
+- `/refresh?name=Yuzutt` 实测返回 `{"ok":true,"cookieLen":128}`，账号文件里的 cookie 被就地更新。

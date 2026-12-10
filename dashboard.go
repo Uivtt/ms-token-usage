@@ -36,13 +36,14 @@ tr td:last-child{border-right:1px solid var(--ln);border-radius:0 12px 12px 0}
 .foot{color:var(--ink2);font-size:11px;margin-top:14px}
 button{background:var(--brand);color:#fff;border:0;border-radius:8px;padding:7px 14px;font-size:13px;cursor:pointer}
 button:disabled{opacity:.6}
+button.mini{padding:3px 8px;font-size:11px;border-radius:6px;background:transparent;color:var(--brand);border:1px solid var(--brand)}
 `)
 	b.WriteString(`</style></head><body><div class="wrap">`)
 	b.WriteString(`<h1>ModelScope 额度面板</h1>`)
 	b.WriteString(`<div class="sub">数据源：账号 JSON 中的 cookie → <code>/openapi/v1/magicubes/*</code>；缓存 60 秒</div>`)
 	b.WriteString(`<div class="cards" id="cards"></div>`)
 	b.WriteString(`<div style="margin-bottom:10px"><button id="ref">刷新</button></div>`)
-	b.WriteString(`<table><thead><tr><th>账号</th><th>站点</th><th>余额</th><th>今日收益</th><th>今日消耗</th><th>状态</th></tr></thead><tbody id="rows"></tbody></table>`)
+	b.WriteString(`<table><thead><tr><th>账号</th><th>站点</th><th>余额</th><th>今日+</th><th>今日-</th><th>模型</th><th>凭证</th><th>状态</th><th></th></tr></thead><tbody id="rows"></tbody></table>`)
 	b.WriteString(`<div class="foot" id="foot"></div>`)
 	b.WriteString(`</div><script>`)
 	b.WriteString(`
@@ -66,6 +67,18 @@ async function load(){
   ).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--ink2)">没有账号</td></tr>';
   document.getElementById('foot').textContent = '来源：'+(s.source||'-')+' · 生成于 '+new Date((s.generatedAt||0)*1000).toLocaleString();
 }
+document.addEventListener('click', async e => {
+  const b = e.target.closest && e.target.closest('button.mini');
+  if (!b) return;
+  b.disabled = true; b.textContent = '…';
+  try {
+    const r = await fetch(location.pathname.replace(/\/$/,'') + '/refresh?name=' + encodeURIComponent(b.dataset.n), {method:'POST'});
+    const j = await r.json();
+    b.textContent = j.ok ? 'OK' : '失败';
+    if (j.ok) setTimeout(load, 1200);
+  } catch (err) { b.textContent = '错误'; }
+  b.disabled = false;
+});
 document.getElementById('ref').onclick = async e => { e.target.disabled=true; await load(); e.target.disabled=false; };
 load();
 `)

@@ -56,7 +56,13 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"io"
 	"fmt"
 	"net/http"
 	"os"
@@ -133,6 +139,11 @@ type accountView struct {
 	HasToken  bool   `json:"hasToken"`
 	State     string `json:"state"`
 	CPA       bool   `json:"inCpa"`
+	OAuth     bool   `json:"oauth"`
+	Models    int    `json:"modelCount"`
+	ModelHint string `json:"modelHint"`
+	TokenOK   bool   `json:"tokenOk"`
+	NeedFix   string `json:"needFix,omitempty"`
 	Error     string `json:"error,omitempty"`
 	FetchedAt int64  `json:"fetchedAt"`
 }
@@ -245,6 +256,35 @@ func handleManagement(req managementRequest) ([]byte, error) {
 	if path == "" || path == "/" {
 		return jsonResource(200, "text/html; charset=utf-8", []byte(dashboardHTML()))
 	}
+	if strings.Contains(path, "/refresh") {
+		name := ""
+		if req.Query != nil {
+			if v, ok := req.Query["name"]; ok && len(v) > 0 {
+				name = v[0]
+			}
+		}
+		entries, _, err := loadAccounts()
+		if err != nil {
+			return jsonResource(500, "application/json", []byte(`{"ok":false,"error":"账号文件读不到"}`))
+		}
+		for _, e := range entries {
+			if e.Username != name && e.Label != name && e.Email != name {
+				continue
+			}
+			host := siteHost(e.Site)
+			ck, err := loginModelScope(host, e.Email, e.Password)
+			if err != nil {
+				out, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+				return jsonResource(200, "application/json", out)
+			}
+			// 回写账号文件（cookie 续期）
+			e.Cookie = ck
+			saveAccountCookie(e)
+			out, _ := json.Marshal(map[string]any{"ok": true, "name": name, "cookieLen": len(ck)})
+			return jsonResource(200, "application/json", out)
+		}
+		return jsonResource(404, "application/json", []byte(`{"ok":false,"error":"账号不在文件里"}`))
+	}
 	if strings.HasSuffix(path, "/summary") {
 		s := buildSummary()
 		raw, _ := json.MarshalIndent(s, "", "  ")
@@ -306,6 +346,30 @@ func loadAccounts() ([]poolEntry, string, error) {
 	return nil, path, fmt.Errorf("无法解析账号文件：%s", path)
 }
 
+// saveAccountCookie 把刷新后的 cookie 写回账号 JSON（保留其它字段）
+func saveAccountCookie(target poolEntry) {
+	path := accountsFile()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var pf poolFile
+	if err := json.Unmarshal(raw, &pf); err != nil || len(pf.Accounts) == 0 {
+		return
+	}
+	for i := range pf.Accounts {
+		a := &pf.Accounts[i]
+		if a.Username == target.Username || a.Label == target.Username || a.Email == target.Email {
+			a.Cookie = target.Cookie
+		}
+	}
+	out, _ := json.MarshalIndent(pf, "", "  ")
+	_ = os.WriteFile(path, out, 0o600)
+	mu.Lock()
+	cache = nil        // 让下次请求重新采集
+	mu.Unlock()
+}
+
 func siteHost(site string) string {
 	switch strings.ToLower(strings.TrimSpace(site)) {
 	case "cn", "modelscope-cn", "modelscope.cn":
@@ -313,6 +377,111 @@ func siteHost(site string) string {
 	default:
 		return "modelscope.ai"
 	}
+}
+
+// rsaEncrypt —— ModelScope 登录要求 RSA-2048/PKCS#1v1.5 后 base64
+func rsaEncrypt(pwd string) string {
+	const pemKey = `-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn8Ue/SM/Jsn9HqDXuj2l
+ILgccwtZDnEM47oKi/Vo5cU/UHmJNj+ypRtBlHy2qgUnW2xFYFJ9wvODe0wsCSq3F
+s7JGJGAUQixKTvdhOa8PvtnG8qmtmCx9Ib0Tei4i7Aa7h2xyLKkG07ylKGyQhIze
+5efUXdAy1jCGgyHC/5LIwIkiF1/LjrOCPe1OEAMuPNunZ96nm1thahiqp6oHD4OZ
+3gmRNE+GSwWNpsbCbbRw0dSS6Crhrr229h3myDs5wzKvXMaFtelFVY8bQJKZhipi
+FFvz4AiBL4vWrETEe9Gcgit7MCpYswzBpTtympuseEZMBNxlIyFNteEggEt4Wyup
+PwIDAQAB
+-----END PUBLIC KEY-----`
+	block, _ := pem.Decode([]byte(pemKey))
+	if block == nil {
+		return ""
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return ""
+	}
+	rsaPub, ok := pub.(*rsa.PublicKey)
+	if !ok {
+		return ""
+	}
+	enc, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPub, []byte(pwd))
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(enc)
+}
+
+// fetchModels 拉该账号侧可见模型（带 token 走鉴权，无 token 走公共目录）
+func fetchModels(baseURL, token string) (int, string) {
+	client := &http.Client{Timeout: httpTO}
+	req, _ := http.NewRequest("GET", baseURL+"/models", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "网络错误"
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	if len(out.Data) == 0 {
+		return 0, "目录为空"
+	}
+	names := make([]string, 0, 3)
+	for i, m := range out.Data {
+		if i >= 3 {
+			break
+		}
+		names = append(names, m.ID)
+	}
+	return len(out.Data), strings.Join(names, " / ")
+}
+
+// loginModelScope 用邮箱+密码重新登录，返回新 cookie
+func loginModelScope(host, email, pwd string) (string, error) {
+	if email == "" || pwd == "" {
+		return "", fmt.Errorf("缺邮箱或密码")
+	}
+	body, _ := json.Marshal(map[string]any{
+		"email":         email,
+		"password":      rsaEncrypt(pwd),
+		"from_site":     "MaaS",
+		"callback_url":  "https://" + host + "/login",
+	})
+	client := &http.Client{Timeout: httpTO}
+	req, _ := http.NewRequest("POST", "https://"+host+"/api/v1/auth/loginRegister", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "success") {
+		return "", fmt.Errorf("登录失败 HTTP %d: %s", resp.StatusCode, trim(string(raw), 80))
+	}
+	var parts []string
+	for _, c := range resp.Cookies() {
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("登录成功但没拿到 cookie")
+	}
+	return strings.Join(parts, "; "), nil
+}
+
+func trim(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 func fetchAccount(e poolEntry) accountView {
@@ -332,8 +501,23 @@ func fetchAccount(e poolEntry) accountView {
 	if v.Username == "" {
 		v.Username = strings.SplitN(e.Email, "@", 2)[0]
 	}
+	// 模型可见性只依赖 token，先探测，避免 cookie 失效时把模型信息也丢了
+	base := "https://api-inference.modelscope.ai/v1"
+	if host == "modelscope.cn" {
+		base = "https://api-inference.modelscope.cn/v1"
+	}
+	v.Models, v.ModelHint = fetchModels(base, e.Token)
+	v.TokenOK = v.Models > 0
+	if !v.HasToken {
+		v.NeedFix = "缺少 token"
+	} else if !v.TokenOK {
+		v.NeedFix = "token 读不到模型"
+	}
+
 	if !v.HasCookie {
-		v.State = "no-cookie"
+		if v.State == "" || v.State == "unknown" {
+			v.State = "no-cookie"
+		}
 		return v
 	}
 
@@ -397,6 +581,7 @@ func fetchAccount(e poolEntry) accountView {
 	}
 
 	v.State = "active"
+
 	return v
 }
 
@@ -430,11 +615,12 @@ func callHost(method string, payload []byte) map[string]any {
 }
 
 // cpaCredentialNames 取 CPA 侧凭证名，用于标记"已同步 / 未同步"
-func cpaCredentialNames() map[string]bool {
+func cpaCredentialIndex() (map[string]bool, map[string]bool) {
 	out := map[string]bool{}
+	oauth := map[string]bool{}
 	res := callHost("host.auth.list", []byte("{}"))
 	if res == nil {
-		return out
+		return out, oauth
 	}
 	arr, _ := res["files"].([]any)
 	if arr == nil {
@@ -445,13 +631,22 @@ func cpaCredentialNames() map[string]bool {
 		if !ok {
 			continue
 		}
+		isOAuth := false
+		for _, k := range []string{"account_type", "AccountType"} {
+			if v, ok := m[k].(string); ok && strings.EqualFold(v, "oauth") {
+				isOAuth = true
+			}
+		}
 		for _, k := range []string{"name", "Name", "id", "ID"} {
 			if v, ok := m[k].(string); ok && v != "" {
 				out[v] = true
+				if isOAuth {
+					oauth[v] = true
+				}
 			}
 		}
 	}
-	return out
+	return out, oauth
 }
 
 func buildSummary() summaryView {
@@ -494,7 +689,7 @@ func buildSummary() summaryView {
 		}
 		return views[i].Username < views[j].Username
 	})
-	synced := cpaCredentialNames()
+	synced, oauthNames := cpaCredentialIndex()
 	for i := range views {
 		key := "ms-" + strings.ToLower(strings.ReplaceAll(views[i].Username, " ", ""))
 		for name := range synced {
@@ -504,6 +699,15 @@ func buildSummary() summaryView {
 			}
 		}
 		_ = key
+		for name := range oauthNames {
+			if strings.Contains(strings.ToLower(name), strings.ToLower(views[i].Username)) {
+				views[i].OAuth = true
+				break
+			}
+		}
+		if views[i].OAuth && !views[i].HasCookie {
+			views[i].NeedFix = "OAuth 凭证缺 cookie，需在 CPA 侧重新授权"
+		}
 	}
 	for _, v := range views {
 		out.TotalBal += v.Balance
