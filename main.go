@@ -76,7 +76,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.3.1"
+	pluginVer  = "0.4.0"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -322,7 +322,9 @@ func handleManagement(req managementRequest) ([]byte, error) {
 				continue
 			}
 			e.Cookie = ck
-			saveAccountCookie(e)
+			if err := saveAccountCookie(e); err != nil {
+				fmt.Printf("[refresh] %s cookie 未写回：%v\n", e.Username, err)
+			}
 			out = append(out, one{e.Username, true, ""})
 		}
 		raw, _ := json.Marshal(map[string]any{"ok": true, "results": out})
@@ -351,7 +353,9 @@ func handleManagement(req managementRequest) ([]byte, error) {
 			}
 			// 回写账号文件（cookie 续期）
 			e.Cookie = ck
-			saveAccountCookie(e)
+			if err := saveAccountCookie(e); err != nil {
+				fmt.Printf("[refresh] %s cookie 未写回：%v\n", e.Username, err)
+			}
 			out, _ := json.Marshal(map[string]any{"ok": true, "name": name, "cookieLen": len(ck)})
 			return jsonResource(200, "application/json", out)
 		}
@@ -417,11 +421,18 @@ func loadAccounts() ([]poolEntry, string, error) {
 	path := accountsFile()
 	raw, err := os.ReadFile(path)
 	if err != nil {
+		// 文件不存在时改用 CPA 已同步的凭证（账号管理推送过来的那批）
+		if list := accountsFromCPA(); len(list) > 0 {
+			return list, "cpa:auth-files", nil
+		}
 		return nil, path, err
 	}
 	var pf poolFile
 	if err := json.Unmarshal(raw, &pf); err == nil && len(pf.Accounts) > 0 {
 		return pf.Accounts, path, nil
+	}
+	if list := accountsFromCPA(); len(list) > 0 {
+		return list, "cpa:auth-files", nil
 	}
 	var arr []poolEntry
 	if err := json.Unmarshal(raw, &arr); err == nil && len(arr) > 0 {
@@ -431,15 +442,15 @@ func loadAccounts() ([]poolEntry, string, error) {
 }
 
 // saveAccountCookie 把刷新后的 cookie 写回账号 JSON（保留其它字段）
-func saveAccountCookie(target poolEntry) {
+func saveAccountCookie(target poolEntry) error {
 	path := accountsFile()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return
+		return err
 	}
 	var pf poolFile
 	if err := json.Unmarshal(raw, &pf); err != nil || len(pf.Accounts) == 0 {
-		return
+		return errNoAccounts
 	}
 	for i := range pf.Accounts {
 		a := &pf.Accounts[i]
@@ -452,7 +463,10 @@ func saveAccountCookie(target poolEntry) {
 	mu.Lock()
 	cache = nil        // 让下次请求重新采集
 	mu.Unlock()
+	return nil
 }
+
+var errNoAccounts = fmt.Errorf("账号文件里没有账号")
 
 func siteHost(site string) string {
 	switch strings.ToLower(strings.TrimSpace(site)) {
@@ -696,6 +710,82 @@ func callHost(method string, payload []byte) map[string]any {
 		return nil
 	}
 	return env.Result
+}
+
+// authGet 取单个凭证文件内容（含 api_key / meta）
+func authGet(name string) map[string]any {
+	raw, _ := json.Marshal(map[string]string{"name": name})
+	res := callHost("host.auth.get", raw)
+	if res == nil {
+		return nil
+	}
+	for _, key := range []string{"file", "auth", "data"} {
+		if m, ok := res[key].(map[string]any); ok {
+			return m
+		}
+	}
+	return res
+}
+
+func cpaFiles() []map[string]any {
+	res := callHost("host.auth.list", []byte("{}"))
+	if res == nil {
+		return nil
+	}
+	arr, _ := res["files"].([]any)
+	if arr == nil {
+		arr, _ = res["Files"].([]any)
+	}
+	out := make([]map[string]any, 0, len(arr))
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// accountsFromCPA 把 CPA 已同步的 ModelScope 凭证转成账号条目（账号管理推送的那批）
+func accountsFromCPA() []poolEntry {
+	files := cpaFiles()
+	out := make([]poolEntry, 0, len(files))
+	for _, f := range files {
+		name, _ := f["name"].(string)
+		if name == "" {
+			continue
+		}
+		provider, _ := f["provider"].(string)
+		label, _ := f["label"].(string)
+		low := strings.ToLower(name + " " + provider + " " + label)
+		if !strings.Contains(low, "modelscope") && !strings.HasPrefix(name, "ms-") {
+			continue
+		}
+		detail := authGet(name)
+		if detail == nil {
+			continue
+		}
+		token, _ := detail["api_key"].(string)
+		meta, _ := detail["meta"].(map[string]any)
+		user, site, cookie := "", "", ""
+		if meta != nil {
+			user, _ = meta["username"].(string)
+			site, _ = meta["site"].(string)
+			cookie, _ = meta["cookie"].(string)
+		}
+		base, _ := detail["base_url"].(string)
+		if site == "" {
+			if strings.Contains(base, "modelscope.cn") {
+				site = "cn"
+			} else {
+				site = "intl"
+			}
+		}
+		if user == "" {
+			user = strings.TrimSuffix(name, ".json")
+		}
+		out = append(out, poolEntry{Label: name, Username: user, Site: site, Token: token, Cookie: cookie})
+	}
+	return out
 }
 
 // cpaCredentialNames 取 CPA 侧凭证名，用于标记"已同步 / 未同步"

@@ -81,6 +81,24 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.4.0 账源改用 CPA 凭证（账号管理同步过来的那批）
+
+不放大文件也能用：**账号管理 APK 同步到 CPA 的凭证就是账源**。
+
+```
+读取顺序：
+  ① accounts_file 配置的 JSON（或默认 ~/.cli-proxy-api/modelscope-accounts.json）
+  ② 没有 → host.auth.list + host.auth.get 读 CPA 凭证
+       api_key  → token
+       meta.username / meta.site → 账号与站点
+       meta.cookie → 额度查询用（账号管理同步时带入）
+```
+
+JSON 里 `source` 字段会显示 `cpa:auth-files` 表示命中第二路。
+
+注意：账源是 CPA 凭证时，`/refresh` 拿到的 cookie 写不回 CPA（宿主无写凭证接口），
+需要在账号管理 APK 里重新「同步 CPA」。
+
 ## v0.3.1 修正面板路由
 
 CPA 不接受 `Path: "/"` 作为资源路径（注册后菜单列表里没有它，访问 404）。
