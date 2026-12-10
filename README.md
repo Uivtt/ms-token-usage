@@ -81,6 +81,21 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.4.1 修 host.auth.get 调用
+
+CPA 的 `host.auth.get` **要 `auth_index` 不是 `name`**，且返回体是 `result.json`（不是 `result.file`）。
+之前两处都写错，导致：`hostFiles` 有值但账号名/站点/cookie 全是空 → 全部 `no-cookie`、余额 0、模型能读但没有额度。
+
+修正后真机实测（29 个号）：
+
+```
+count=29  hostFiles=29
+总余额=6993  今日收益=8370  今日消耗=108597
+tmpy01        modelscope.ai  bal=382 +290 models=38 active
+Yizutt       modelscope.cn   bal=…   active
+active: 29/29
+```
+
 ## v0.4.0 账源改用 CPA 凭证（账号管理同步过来的那批）
 
 不放大文件也能用：**账号管理 APK 同步到 CPA 的凭证就是账源**。

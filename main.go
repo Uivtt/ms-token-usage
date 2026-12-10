@@ -76,7 +76,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.4.0"
+	pluginVer  = "0.4.1"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -154,6 +154,8 @@ type accountView struct {
 	OAuth     bool   `json:"oauth"`
 	Models    int    `json:"modelCount"`
 	ModelHint string `json:"modelHint"`
+	// 诊断
+	HostFiles int `json:"hostFiles"`
 	TokenOK   bool   `json:"tokenOk"`
 	NeedFix   string `json:"needFix,omitempty"`
 	Error     string `json:"error,omitempty"`
@@ -161,12 +163,15 @@ type accountView struct {
 }
 
 type summaryView struct {
+	BuildTag    string        `json:"buildTag"`
 	GeneratedAt int64         `json:"generatedAt"`
 	Count       int           `json:"count"`
 	TotalBal    int           `json:"totalBalance"`
 	TotalEarn   int           `json:"totalTodayEarned"`
 	TotalCost   int           `json:"totalTodaySpent"`
 	Source      string        `json:"source"`
+	HostFiles   int           `json:"hostFiles"`
+	HostErr     string        `json:"hostErr,omitempty"`
 	Accounts    []accountView `json:"accounts"`
 }
 
@@ -282,7 +287,8 @@ func handleMethod(method string, body []byte) ([]byte, error) {
 	case "management.register":
 		return okEnvelope(`{"resources":[` +
 			`{"Path":"/panel","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
-			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"}` +
+			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"},` +
+			`{"Path":"/debug","Menu":"诊断","Description":"宿主 API 原始返回"}` +
 			`]}`)
 	case "management.handle":
 		var req managementRequest
@@ -302,6 +308,28 @@ func handleManagement(req managementRequest) ([]byte, error) {
 	}
 	if path == "" || path == "/" || strings.Contains(path, "/panel") {
 		return jsonResource(200, "text/html; charset=utf-8", []byte(dashboardHTML()))
+	}
+	if strings.Contains(path, "/debug") {
+		files := cpaFiles()
+		sample, sampleIdx := "", ""
+		if len(files) > 0 {
+			sample, _ = files[0]["name"].(string)
+			sampleIdx, _ = files[0]["auth_index"].(string)
+		}
+		rc1, raw1 := rawHostCall("host.auth.list", []byte("{}"))
+		rc2, raw2 := rawHostCall("host.auth.get", []byte(`{"auth_index":"`+sampleIdx+`"}`))
+		clip := func(s string) string {
+			if len(s) > 700 {
+				return s[:700] + "…"
+			}
+			return s
+		}
+		out, _ := json.Marshal(map[string]any{
+			"hostReady": hostReady, "files": len(files), "sample": sample,
+			"listRc": rc1, "listRaw": clip(raw1),
+			"getRc": rc2, "getRaw": clip(raw2),
+		})
+		return jsonResource(200, "application/json", out)
 	}
 	if strings.Contains(path, "/refreshall") {
 		entries, _, err := loadAccounts()
@@ -683,6 +711,27 @@ func fetchAccount(e poolEntry) accountView {
 	return v
 }
 
+// rawHostCall 原始调用，返回 rc 与响应字节，供 /debug 用
+func rawHostCall(method string, payload []byte) (int, string) {
+	if !hostReady {
+		return -1, "host not ready"
+	}
+	cMethod := C.CString(method)
+	defer C.free(unsafe.Pointer(cMethod))
+	var response C.cliproxy_buffer
+	var req *C.uint8_t
+	if len(payload) > 0 {
+		req = (*C.uint8_t)(C.CBytes(payload))
+		defer C.free(unsafe.Pointer(req))
+	}
+	rc := C.call_host_api(cMethod, req, C.size_t(len(payload)), &response)
+	if response.ptr == nil {
+		return int(rc), ""
+	}
+	defer C.free_host_buffer(response.ptr, response.len)
+	return int(rc), string(C.GoBytes(unsafe.Pointer(response.ptr), C.int(response.len)))
+}
+
 // callHost 调宿主 API（如 host.auth.list）；未接宿主时返回 nil
 func callHost(method string, payload []byte) map[string]any {
 	if !hostReady {
@@ -709,22 +758,52 @@ func callHost(method string, payload []byte) map[string]any {
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil
 	}
-	return env.Result
+	if env.Result != nil {
+		return env.Result
+	}
+	// 宿主也可能直接返回裸对象
+	var plain map[string]any
+	if err := json.Unmarshal(raw, &plain); err == nil {
+		return plain
+	}
+	return nil
 }
 
-// authGet 取单个凭证文件内容（含 api_key / meta）
-func authGet(name string) map[string]any {
-	raw, _ := json.Marshal(map[string]string{"name": name})
-	res := callHost("host.auth.get", raw)
+// authGet 取单个凭证文件内容；CPA 要求 auth_index，name 只是兜底
+func authGet(name, authIndex string) map[string]any {
+	var res map[string]any
+	if authIndex != "" {
+		raw, _ := json.Marshal(map[string]string{"auth_index": authIndex})
+		res = callHost("host.auth.get", raw)
+	}
+	if res == nil && name != "" {
+		raw, _ := json.Marshal(map[string]string{"name": name})
+		res = callHost("host.auth.get", raw)
+	}
 	if res == nil {
 		return nil
 	}
-	for _, key := range []string{"file", "auth", "data"} {
+	for _, key := range []string{"json", "file", "auth", "data"} {
 		if m, ok := res[key].(map[string]any); ok {
 			return m
 		}
+		if sv, ok := res[key].(string); ok && strings.HasPrefix(strings.TrimSpace(sv), "{") {
+			var m map[string]any
+			if json.Unmarshal([]byte(sv), &m) == nil {
+				return m
+			}
+		}
 	}
 	return res
+}
+
+func firstStr(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func cpaFiles() []map[string]any {
@@ -760,12 +839,19 @@ func accountsFromCPA() []poolEntry {
 		if !strings.Contains(low, "modelscope") && !strings.HasPrefix(name, "ms-") {
 			continue
 		}
-		detail := authGet(name)
+		idx, _ := f["auth_index"].(string)
+		detail := authGet(name, idx)
 		if detail == nil {
 			continue
 		}
-		token, _ := detail["api_key"].(string)
-		meta, _ := detail["meta"].(map[string]any)
+		token := firstStr(detail, "api_key", "apiKey", "api-key", "key")
+		meta := map[string]any{}
+		switch mv := detail["meta"].(type) {
+		case map[string]any:
+			meta = mv
+		case string:
+			_ = json.Unmarshal([]byte(mv), &meta)
+		}
 		user, site, cookie := "", "", ""
 		if meta != nil {
 			user, _ = meta["username"].(string)
@@ -828,11 +914,17 @@ func buildSummary() summaryView {
 	defer mu.Unlock()
 
 	if cache != nil && time.Since(cacheAt) < cacheTTL {
-		return *cache
+		cp := *cache
+		rc, raw := rawHostCall("host.auth.list", []byte("{}"))
+		if len(raw) > 160 {
+			raw = raw[:160] + "…"
+		}
+		cp.HostErr = fmt.Sprintf("cached hostReady=%v rc=%d raw=%s", hostReady, rc, raw)
+		return cp
 	}
 
 	entries, path, err := loadAccounts()
-	out := summaryView{GeneratedAt: time.Now().Unix(), Source: path}
+	out := summaryView{BuildTag: "0.4.1", GeneratedAt: time.Now().Unix(), Source: path}
 	if err != nil {
 		out.Accounts = []accountView{{Username: "-", State: "error", Error: err.Error()}}
 		cache, cacheAt = &out, time.Now()
@@ -864,6 +956,12 @@ func buildSummary() summaryView {
 		return views[i].Username < views[j].Username
 	})
 	synced, oauthNames := cpaCredentialIndex()
+	out.HostFiles = len(cpaFiles())
+	if !hostReady {
+		out.HostErr = "host not ready"
+	} else if len(out.Accounts) > 0 && len(cpaFiles()) == 0 {
+		out.HostErr = "host.auth.list 返回 0 条"
+	}
 	for i := range views {
 		key := "ms-" + strings.ToLower(strings.ReplaceAll(views[i].Username, " ", ""))
 		for name := range synced {
