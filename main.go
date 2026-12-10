@@ -76,7 +76,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.4.1"
+	pluginVer  = "0.5.0"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -238,6 +238,7 @@ func cliproxyPluginShutdown() {}
 func metadataJSON() string {
 	return `{"Name":"` + pluginID + `","Version":"` + pluginVer + `",` +
 		`"Author":"Uivtt","GitHubRepository":"` + repoURL + `",` +
+		`"QuotaProvider":"openai-compatibility","OAuthProvider":"",` +
 		`"ConfigFields":[` +
 		`{"Name":"账号文件","Key":"accounts_file","Type":"string","Description":"mspool 导出 JSON 路径，留空用默认 ~/.cli-proxy-api/modelscope-accounts.json"},` +
 		`{"Name":"刷新秒数","Key":"refresh_seconds","Type":"number","Description":"额度缓存秒数，默认 60"},` +
@@ -283,13 +284,31 @@ func handleMethod(method string, body []byte) ([]byte, error) {
 	case "plugin.register", "plugin.reconfigure":
 		applyConfig(body)
 		return okEnvelope(`{"schema_version":1,"metadata":` + metadataJSON() +
-			`,"capabilities":{"management_api":true}}`)
+			`,"capabilities":{"management_api":true,"supports_quota":true}}`)
 	case "management.register":
 		return okEnvelope(`{"resources":[` +
 			`{"Path":"/panel","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
 			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"},` +
 			`{"Path":"/debug","Menu":"诊断","Description":"宿主 API 原始返回"}` +
 			`]}`)
+	case "quota.identifier":
+		return okEnvelope(`{"id":"openai-compatibility","name":"ModelScope","provider":"openai-compatibility","providers":["openai-compatibility","modelscope"]}`)
+	case "quota.describe":
+		return okEnvelope(`{"display_name":"ModelScope 额度","buckets":[` +
+			`{"id":"balance","display_name":"余额"},` +
+			`{"id":"today_earned","display_name":"今日收益"},` +
+			`{"id":"today_spent","display_name":"今日消耗"}]}`)
+	case "quota.fetch":
+		var qreq struct {
+			AuthIndex string `json:"auth_index"`
+			Name      string `json:"name"`
+		}
+		if len(body) > 0 {
+			_ = json.Unmarshal(body, &qreq)
+		}
+		return okEnvelope(quotaFetchJSON(qreq.AuthIndex, qreq.Name))
+	case "quota.reset":
+		return okEnvelope(`{"reset":false,"reason":"ModelScope 额度由平台每日发放，无法重置"}`)
 	case "management.handle":
 		var req managementRequest
 		if len(body) > 0 {
@@ -907,6 +926,65 @@ func cpaCredentialIndex() (map[string]bool, map[string]bool) {
 		}
 	}
 	return out, oauth
+}
+
+// quotaFetchJSON 给 CPA 额度管理页用的结构：groups[].buckets[].remainingFraction + summary[]
+func quotaFetchJSON(authIndex, name string) string {
+	detail := authGet(name, authIndex)
+	if detail == nil {
+		return `{"groups":[],"summary":[],"error":"credential not found"}`
+	}
+	meta := map[string]any{}
+	switch mv := detail["meta"].(type) {
+	case map[string]any:
+		meta = mv
+	case string:
+		_ = json.Unmarshal([]byte(mv), &meta)
+	}
+	user, _ := meta["username"].(string)
+	site, _ := meta["site"].(string)
+	cookie, _ := meta["cookie"].(string)
+	token := firstStr(detail, "api_key", "apiKey", "api-key", "key")
+	if user == "" {
+		user = strings.TrimSuffix(name, ".json")
+	}
+	e := poolEntry{Username: user, Site: site, Token: token, Cookie: cookie}
+	v := fetchAccount(e)
+
+	// remainingFraction 表示"剩余比例"，余额按 400 当满分（ModelScope 日额度上限）
+	frac := 0.0
+	if v.Balance > 0 {
+		frac = float64(v.Balance) / 400.0
+		if frac > 1 {
+			frac = 1
+		}
+	}
+	out := map[string]any{
+		"subscription": map[string]any{"plan": "Free", "tierName": "ModelScope"},
+		"groups": []map[string]any{{
+			"displayName": "ModelScope 额度",
+			"buckets": []map[string]any{
+				{"bucketId": "balance", "displayName": "余额", "remainingFraction": frac},
+				{"bucketId": "today_earned", "displayName": "今日收益", "remainingFraction": boolFrac(v.TodayEarn > 0)},
+				{"bucketId": "today_spent", "displayName": "今日消耗", "remainingFraction": boolFrac(v.TodayCost > 0)},
+			},
+		}},
+		"summary": []map[string]any{
+			{"key": "balance", "label": "余额", "value": v.Balance, "format": "number"},
+			{"key": "today_earned", "label": "今日收益", "value": v.TodayEarn, "format": "number"},
+			{"key": "today_spent", "label": "今日消耗", "value": v.TodayCost, "format": "number"},
+			{"key": "models", "label": "可用模型", "value": v.Models, "format": "number"},
+		},
+	}
+	raw, _ := json.Marshal(out)
+	return string(raw)
+}
+
+func boolFrac(ok bool) float64 {
+	if ok {
+		return 1
+	}
+	return 0
 }
 
 func buildSummary() summaryView {

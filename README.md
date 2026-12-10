@@ -81,6 +81,29 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.5.0 尝试接入额度管理（quota.*）
+
+插件实现了 `quota.identifier` / `quota.describe` / `quota.fetch` / `quota.reset`，
+并在 `plugin.register` 里声明 `supports_quota`。
+
+**实测结论（CPA 8.1.20）：这条路走不通。**
+
+```
+POST /v8/management/plugins/ms-token-usage/quota
+→ 404 {"error":"quota provider not found for plugin"}
+```
+
+原因：CPA 的插件能力表里没有 quota（官方 examples 只有 usage / management-api / executor / auth 等），
+`/plugins/{id}/quota` 只对**内置的 OAuth 额度提供方**（Copilot / Devin / Muse / Kimi）开放。
+第三方插件无法注册成 quota provider。
+
+额度数据仍通过插件面板提供：
+
+```
+/v0/resource/plugins/ms-token-usage/panel     余额 / 今日收益 / 今日消耗 / 模型数
+/v0/resource/plugins/ms-token-usage/summary   同上 JSON
+```
+
 ## v0.4.1 修 host.auth.get 调用
 
 CPA 的 `host.auth.get` **要 `auth_index` 不是 `name`**，且返回体是 `result.json`（不是 `result.file`）。
