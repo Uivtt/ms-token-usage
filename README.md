@@ -81,6 +81,50 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.6.0 做成"原版插件"：auth + model + panel
+
+能力声明：
+
+```json
+{"management_api":true,"auth_provider":true,"model_provider":true,"supports_quota":true}
+```
+
+### 参考原版（Kimi）的做法
+
+Kimi 在 `internal/auth/kimi` 里用 **OAuth2 device flow**：
+`/api/oauth/device_authorization` 取 device_code → 用户浏览器授权 → `/api/oauth/token` 换 token。
+
+ModelScope 没有 OAuth，改用等价结构：**插件托管的登录页 + 轮询**
+
+```
+auth.identifier   → {"identifier":"modelscope"}
+auth.login.start  → {"Provider":"modelscope","URL":"/v0/resource/plugins/ms-token-usage/login?state=…",
+                     "State":"…","ExpiresAt":"…"}
+auth.login.poll   → pending / success + Auth{Provider,ID,FileName,Label,StorageJSON,Metadata}
+auth.refresh      → 用 meta.email + meta.password 重新登录，换新 cookie
+auth.parse        → 解析 StorageJSON，回填 Auth
+model.static      → 站点 /v1/models 的 38 个模型
+```
+
+登录页 `GET /v0/resource/plugins/ms-token-usage/login?state=…&email=…&password=…&site=intl`
+→ RSA 登录 ModelScope → 取 cookie → 拉模型目录 → 组凭证 JSON（含 models + meta）。
+
+### 真机实测（CPA 8.1.20）
+
+| 项 | 结果 |
+|---|---|
+| `supports_oauth` | **true**，`oauth_provider=modelscope` |
+| `GET /v8/management/oauth/auth-url?provider=modelscope` | 200，返回插件登录页 URL |
+| 登录页提交 | 200「登录成功」，CPA 自动落盘 `ms-modelscope-tmpzq641026-yizutt.xyz.json` |
+| 凭证内容 | `base_url` + `api_key` + `meta{cookie,email,password,site}` + **38 个 models** |
+| `model_provider` | 关掉 config 的 provider 后 `/v1/models` 仍是 **38**（来自插件） |
+| 路由 | 仍需 config 里 provider 的 `base-url`（否则 chat 报 `missing provider baseURL`） |
+| `supports_quota` | 仍为 false，`/plugins/{id}/quota` 404 |
+
+### 资源路由只能 GET
+
+CPA 的 `management.handle` 只接受 GET，POST 直接 404 → 面板按钮与登录表单全部改成 GET。
+
 ## v0.5.0 尝试接入额度管理（quota.*）
 
 插件实现了 `quota.identifier` / `quota.describe` / `quota.fetch` / `quota.reset`，

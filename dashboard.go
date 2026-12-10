@@ -72,7 +72,7 @@ document.addEventListener('click', async e => {
   if (!b) return;
   b.disabled = true; b.textContent = '…';
   try {
-    const r = await fetch(location.pathname.replace(/\/$/,'') + '/refresh?name=' + encodeURIComponent(b.dataset.n), {method:'POST'});
+    const r = await fetch(location.pathname.replace(/\/$/,'') + '/refresh?name=' + encodeURIComponent(b.dataset.n));
     const j = await r.json();
     b.textContent = j.ok ? 'OK' : '失败';
     if (j.ok) setTimeout(load, 1200);
@@ -83,7 +83,7 @@ document.getElementById('refall').onclick = async () => {
   const b = document.getElementById('refall');
   b.disabled = true; b.textContent = '续期中…';
   try {
-    const r = await fetch(location.pathname.replace(/\/$/,'') + '/refreshall', {method:'POST'});
+    const r = await fetch(location.pathname.replace(/\/$/,'') + '/refreshall');
     const j = await r.json();
     const ok = (j.results||[]).filter(x=>x.ok).length;
     b.textContent = '成功 ' + ok + '/' + (j.results||[]).length;

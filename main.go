@@ -56,7 +56,9 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
+	"net/url"
 	"crypto/rand"
+	"encoding/hex"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
@@ -76,7 +78,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.5.0"
+	pluginVer  = "0.6.0"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -238,7 +240,7 @@ func cliproxyPluginShutdown() {}
 func metadataJSON() string {
 	return `{"Name":"` + pluginID + `","Version":"` + pluginVer + `",` +
 		`"Author":"Uivtt","GitHubRepository":"` + repoURL + `",` +
-		`"QuotaProvider":"openai-compatibility","OAuthProvider":"",` +
+		`"QuotaProvider":"modelscope","OAuthProvider":"modelscope",` +
 		`"ConfigFields":[` +
 		`{"Name":"账号文件","Key":"accounts_file","Type":"string","Description":"mspool 导出 JSON 路径，留空用默认 ~/.cli-proxy-api/modelscope-accounts.json"},` +
 		`{"Name":"刷新秒数","Key":"refresh_seconds","Type":"number","Description":"额度缓存秒数，默认 60"},` +
@@ -284,15 +286,38 @@ func handleMethod(method string, body []byte) ([]byte, error) {
 	case "plugin.register", "plugin.reconfigure":
 		applyConfig(body)
 		return okEnvelope(`{"schema_version":1,"metadata":` + metadataJSON() +
-			`,"capabilities":{"management_api":true,"supports_quota":true}}`)
+			`,"capabilities":{"management_api":true,"auth_provider":true,"model_provider":true,"supports_quota":true}}`)
 	case "management.register":
 		return okEnvelope(`{"resources":[` +
 			`{"Path":"/panel","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
 			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"},` +
+			`{"Path":"/login","Menu":"ModelScope 登录","Description":"OAuth 登录页：邮箱+密码换取凭证"},` +
 			`{"Path":"/debug","Menu":"诊断","Description":"宿主 API 原始返回"}` +
 			`]}`)
+	case "auth.identifier":
+		return okEnvelope(`{"identifier":"modelscope"}`)
+	case "auth.login.start":
+		st := newLoginState()
+		return okEnvelope(fmt.Sprintf(`{"Provider":"modelscope","URL":"%s","State":"%s","ExpiresAt":"%s"}`,
+			st.url(), st.state, st.expires.Format(time.RFC3339)))
+	case "auth.login.poll":
+		var preq struct{ State string `json:"State"` }
+		_ = json.Unmarshal(body, &preq)
+		return okEnvelope(pollLogin(preq.State))
+	case "auth.refresh":
+		var areq struct{ StorageJSON string `json:"StorageJSON"` }
+		_ = json.Unmarshal(body, &areq)
+		return okEnvelope(refreshAuth(areq.StorageJSON))
+	case "auth.parse":
+		var preq2 struct{ StorageJSON string `json:"StorageJSON"` }
+		_ = json.Unmarshal(body, &preq2)
+		return okEnvelope(parseAuth(preq2.StorageJSON))
+	case "model.static":
+		return okEnvelope(modelStaticJSON())
+	case "model.for_auth":
+		return okEnvelope(modelStaticJSON())
 	case "quota.identifier":
-		return okEnvelope(`{"id":"openai-compatibility","name":"ModelScope","provider":"openai-compatibility","providers":["openai-compatibility","modelscope"]}`)
+		return okEnvelope(`{"identifier":"modelscope","id":"modelscope","name":"ModelScope","provider":"modelscope"}`)
 	case "quota.describe":
 		return okEnvelope(`{"display_name":"ModelScope 额度","buckets":[` +
 			`{"id":"balance","display_name":"余额"},` +
@@ -327,6 +352,75 @@ func handleManagement(req managementRequest) ([]byte, error) {
 	}
 	if path == "" || path == "/" || strings.Contains(path, "/panel") {
 		return jsonResource(200, "text/html; charset=utf-8", []byte(dashboardHTML()))
+	}
+	if strings.Contains(path, "/login") {
+		qEmail, qPwd, qSite, qState := "", "", "", ""
+		if req.Query != nil {
+			get := func(k string) string {
+				if v, ok := req.Query[k]; ok && len(v) > 0 {
+					return v[0]
+				}
+				return ""
+			}
+			qEmail, qPwd, qSite, qState = get("email"), get("password"), get("site"), get("state")
+		}
+		if qEmail != "" && qPwd != "" {
+			if qSite == "" {
+				qSite = "intl"
+			}
+			if err := loginSubmit(qState, qEmail, qPwd, qSite); err != nil {
+				page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px"><h2>登录失败</h2><p style="color:#dc2626">%s</p></body>`, err.Error())
+				return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+			}
+			page := `<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px"><h2>登录成功</h2><p>可以关闭本页，CLI Proxy API 会自动完成导入。</p></body>`
+			return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+		}
+		if strings.EqualFold(req.Method, "POST") {
+			form, _ := url.ParseQuery(string(req.Body))
+			for k, v := range req.Query {
+				if len(v) > 0 && form.Get(k) == "" {
+					form.Set(k, v[0])
+				}
+			}
+			state := form.Get("state")
+			email := form.Get("email")
+			pwd := form.Get("password")
+			site := form.Get("site")
+			if site == "" {
+				site = "intl"
+			}
+			if err := loginSubmit(state, email, pwd, site); err != nil {
+				page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px">
+<h2>登录失败</h2><p style="color:#dc2626">%s</p><a href="javascript:history.back()">返回</a></body>`, err.Error())
+				return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+			}
+			page := `<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px">
+<h2>登录成功</h2><p>可以关闭本页，回到 CLI Proxy API 等待自动完成。</p></body>`
+			return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+		}
+		state := ""
+		if req.Query != nil {
+			if v, ok := req.Query["state"]; ok && len(v) > 0 {
+				state = v[0]
+			}
+		}
+		page := fmt.Sprintf(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>ModelScope 登录</title>
+<style>body{font:14px/1.6 system-ui;margin:0;padding:24px;background:#f5f7fa;color:#0f172a}
+.card{max-width:420px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px}
+h2{margin:0 0 16px;font-size:18px}label{display:block;margin:10px 0 4px;color:#64748b;font-size:12px}
+input,select{width:100%%;padding:9px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px}
+button{margin-top:16px;width:100%%;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:14px}
+.tip{color:#64748b;font-size:12px;margin-top:12px}</style></head><body>
+<div class="card"><h2>ModelScope 登录</h2>
+<form method="get"><input type="hidden" name="state" value="%s">
+<label>站点</label><select name="site"><option value="intl">modelscope.ai（国际）</option><option value="cn">modelscope.cn（国内）</option></select>
+<label>邮箱</label><input name="email" type="email" required placeholder="you@example.com">
+<label>密码</label><input name="password" type="password" required>
+<button type="submit">登录并导入</button></form>
+<div class="tip">插件用同一套登录接口换取 cookie，成功后自动把凭证写进 CLI Proxy API。</div>
+</div></body></html>`, state)
+		return jsonResource(200, "text/html; charset=utf-8", []byte(page))
 	}
 	if strings.Contains(path, "/debug") {
 		files := cpaFiles()
@@ -1094,3 +1188,204 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 }
 
 // 供 dashboard 内联使用（不放外部资源）
+
+// ── OAuth 风格登录（ModelScope 无 OAuth，用插件托管的登录页 + 轮询）──────
+
+type loginState struct {
+	state   string
+	expires time.Time
+	mu      sync.Mutex
+	done    bool
+	email   string
+	cred    map[string]any
+	errMsg  string
+}
+
+var (
+	loginMu     sync.Mutex
+	loginStates = map[string]*loginState{}
+)
+
+func newLoginState() *loginState {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	st := &loginState{state: hex.EncodeToString(b), expires: time.Now().Add(10 * time.Minute)}
+	loginMu.Lock()
+	loginStates[st.state] = st
+	loginMu.Unlock()
+	return st
+}
+
+func (s *loginState) url() string {
+	home, _ := os.UserHomeDir()
+	_ = home
+	return "/v0/resource/plugins/" + pluginID + "/login?state=" + s.state
+}
+
+func getLoginState(state string) *loginState {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	return loginStates[state]
+}
+
+// loginSubmit 处理登录页表单：邮箱 + 密码 → RSA 登录 → 换取 cookie/token
+func loginSubmit(state, email, password, site string) error {
+	st := getLoginState(state)
+	if st == nil {
+		return fmt.Errorf("state 无效")
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	host := siteHost(site)
+	ck, err := loginModelScope(host, email, password)
+	if err != nil {
+		st.errMsg = err.Error()
+		return err
+	}
+	base := "https://api-inference.modelscope.ai/v1"
+	if host == "modelscope.cn" {
+		base = "https://api-inference.modelscope.cn/v1"
+	}
+	// 取站点模型目录（写进凭证，插件同时通过 model.static 提供）
+	ids := fetchModelIDs(base, "")
+	cred := map[string]any{
+		"type":     "openai-compatibility",
+		"base_url": base,
+		"api_key":  "",
+		"headers":  map[string]any{"X-ModelScope-User": email},
+		"meta":     map[string]any{"site": site, "username": email, "cookie": ck, "password": password, "email": email},
+	}
+	if len(ids) > 0 {
+		ms := make([]map[string]any, 0, len(ids))
+		for _, id := range ids {
+			ms = append(ms, map[string]any{"name": id, "alias": id})
+		}
+		cred["models"] = ms
+	}
+	st.email = email
+	st.cred = cred
+	st.done = true
+	return nil
+}
+
+func pollLogin(state string) string {
+	st := getLoginState(state)
+	if st == nil {
+		return `{"Status":"error","Message":"state 无效或已过期"}`
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.errMsg != "" {
+		return fmt.Sprintf(`{"Status":"error","Message":%q}`, st.errMsg)
+	}
+	if !st.done {
+		return `{"Status":"pending","Message":"请在插件登录页完成账号登录"}`
+	}
+	return `{"Status":"success","Message":"登录成功","Auth":` + authJSON(st.email, st.cred) + `}`
+}
+
+func authJSON(email string, cred map[string]any) string {
+	raw, _ := json.Marshal(cred)
+	id := strings.ReplaceAll(email, "@", "-")
+	return fmt.Sprintf(`{"Provider":"modelscope","ID":%q,"FileName":%q,"Label":"ModelScope %s","StorageJSON":%q,"Metadata":{"type":"openai-compatibility","site":"%s"}}`,
+		id, "ms-modelscope-"+id+".json", email, base64.StdEncoding.EncodeToString(raw), cred["base_url"])
+}
+
+func parseAuth(storageB64 string) string {
+	raw, err := base64.StdEncoding.DecodeString(storageB64)
+	if err != nil {
+		return `{"Handled":false}`
+	}
+	var cred map[string]any
+	if json.Unmarshal(raw, &cred) != nil {
+		return `{"Handled":false}`
+	}
+	meta, _ := cred["meta"].(map[string]any)
+	email := ""
+	if meta != nil {
+		email, _ = meta["email"].(string)
+		if email == "" {
+			email, _ = meta["username"].(string)
+		}
+	}
+	return `{"Handled":true,"Auth":` + authJSON(email, cred) + `}`
+}
+
+func refreshAuth(storageB64 string) string {
+	raw, err := base64.StdEncoding.DecodeString(storageB64)
+	if err != nil {
+		return `{"Auth":null}`
+	}
+	var cred map[string]any
+	if json.Unmarshal(raw, &cred) != nil {
+		return `{"Auth":null}`
+	}
+	meta, _ := cred["meta"].(map[string]any)
+	email, pwd, site := "", "", "intl"
+	if meta != nil {
+		email, _ = meta["email"].(string)
+		pwd, _ = meta["password"].(string)
+		if sv, ok := meta["site"].(string); ok && sv != "" {
+			site = sv
+		}
+	}
+	if email == "" || pwd == "" {
+		return `{"Auth":null}`
+	}
+	ck, err := loginModelScope(siteHost(site), email, pwd)
+	if err != nil {
+		return fmt.Sprintf(`{"Auth":null,"Error":%q}`, err.Error())
+	}
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["cookie"] = ck
+	cred["meta"] = meta
+	return `{"Auth":` + authJSON(email, cred) + `,"NextRefreshAfter":"` + time.Now().Add(6*time.Hour).Format(time.RFC3339) + `"}`
+}
+
+// fetchModelIDs 取站点模型目录
+func fetchModelIDs(base, token string) []string {
+	client := &http.Client{Timeout: httpTO}
+	req, _ := http.NewRequest("GET", base+"/models", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(out.Data))
+	for _, m := range out.Data {
+		if m.ID != "" {
+			ids = append(ids, m.ID)
+		}
+	}
+	return ids
+}
+
+func modelStaticJSON() string {
+	ids := fetchModelIDs("https://api-inference.modelscope.ai/v1", "")
+	if len(ids) == 0 {
+		return `{"Provider":"modelscope","Models":[]}`
+	}
+	var b strings.Builder
+	b.WriteString(`{"Provider":"modelscope","Models":[`)
+	for i, id := range ids {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(fmt.Sprintf(`{"ID":%q,"Object":"model","OwnedBy":"modelscope","DisplayName":%q,"SupportedGenerationMethods":["chat"],"UserDefined":true}`, id, id))
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
