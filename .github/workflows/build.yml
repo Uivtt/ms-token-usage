@@ -1,0 +1,33 @@
+name: build
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - {goos: linux, goarch: amd64, ext: so, cc: gcc}
+          - {goos: linux, goarch: arm64, ext: so, cc: aarch64-linux-gnu-gcc}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.22"}
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: build
+        env:
+          CGO_ENABLED: "1"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CC: ${{ matrix.cc }}
+        run: |
+          mkdir -p dist/${{ matrix.goos }}-${{ matrix.goarch }}
+          go build -buildmode=c-shared -ldflags "-s -w" \
+            -o dist/${{ matrix.goos }}-${{ matrix.goarch }}/ms-token-usage.${{ matrix.ext }} .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ms-token-usage-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/**
