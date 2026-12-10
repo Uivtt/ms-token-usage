@@ -76,11 +76,23 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.1.0"
+	pluginVer  = "0.3.0"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
-	cacheTTL   = 60 * time.Second
 	httpTO     = 15 * time.Second
 )
+
+var (
+	cfgMu    sync.RWMutex
+	cfg      pluginCfg
+	cacheTTL = 60 * time.Second
+)
+
+type pluginCfg struct {
+	AccountsFile   string `json:"accounts_file"`
+	RefreshSeconds int    `json:"refresh_seconds"`
+	Concurrency    int    `json:"concurrency"`
+	AutoRefresh    bool   `json:"auto_refresh"`
+}
 
 // ── 插件协议信封 ────────────────────────────────────────────────
 
@@ -227,9 +239,42 @@ func metadataJSON() string {
 		`]}`
 }
 
+// applyConfig 兼容 {"config":{...}} 与扁平两种投递方式
+func applyConfig(body []byte) {
+	if len(body) == 0 {
+		return
+	}
+	var wrap struct {
+		Config pluginCfg `json:"config"`
+	}
+	var flat pluginCfg
+	_ = json.Unmarshal(body, &wrap)
+	_ = json.Unmarshal(body, &flat)
+	next := wrap.Config
+	if next.RefreshSeconds == 0 && next.AccountsFile == "" {
+		next = flat
+	}
+	cfgMu.Lock()
+	cfg = next
+	if next.RefreshSeconds > 0 {
+		cacheTTL = time.Duration(next.RefreshSeconds) * time.Second
+	}
+	cfgMu.Unlock()
+	mu.Lock()
+	cache = nil
+	mu.Unlock()
+}
+
+func currentCfg() pluginCfg {
+	cfgMu.RLock()
+	defer cfgMu.RUnlock()
+	return cfg
+}
+
 func handleMethod(method string, body []byte) ([]byte, error) {
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
+		applyConfig(body)
 		return okEnvelope(`{"schema_version":1,"metadata":` + metadataJSON() +
 			`,"capabilities":{"management_api":true}}`)
 	case "management.register":
@@ -255,6 +300,31 @@ func handleManagement(req managementRequest) ([]byte, error) {
 	}
 	if path == "" || path == "/" {
 		return jsonResource(200, "text/html; charset=utf-8", []byte(dashboardHTML()))
+	}
+	if strings.Contains(path, "/refreshall") {
+		entries, _, err := loadAccounts()
+		if err != nil {
+			return jsonResource(500, "application/json", []byte(`{"ok":false,"error":"账号文件读不到"}`))
+		}
+		type one struct {
+			Name string `json:"name"`
+			OK   bool   `json:"ok"`
+			Err  string `json:"err,omitempty"`
+		}
+		out := make([]one, 0, len(entries))
+		for _, e := range entries {
+			host := siteHost(e.Site)
+			ck, e2 := loginModelScope(host, e.Email, e.Password)
+			if e2 != nil {
+				out = append(out, one{e.Username, false, e2.Error()})
+				continue
+			}
+			e.Cookie = ck
+			saveAccountCookie(e)
+			out = append(out, one{e.Username, true, ""})
+		}
+		raw, _ := json.Marshal(map[string]any{"ok": true, "results": out})
+		return jsonResource(200, "application/json", raw)
 	}
 	if strings.Contains(path, "/refresh") {
 		name := ""
@@ -310,9 +380,21 @@ func jsonResource(code int, ctype string, payload []byte) ([]byte, error) {
 	return raw, nil
 }
 
+func expandHome(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home + p[1:]
+		}
+	}
+	return p
+}
+
 // ── 数据采集 ───────────────────────────────────────────────────
 
 func accountsFile() string {
+	if p := currentCfg().AccountsFile; p != "" {
+		return expandHome(p)
+	}
 	if p := os.Getenv("MS_ACCOUNTS_FILE"); p != "" {
 		return p
 	}

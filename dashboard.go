@@ -42,7 +42,7 @@ button.mini{padding:3px 8px;font-size:11px;border-radius:6px;background:transpar
 	b.WriteString(`<h1>ModelScope 额度面板</h1>`)
 	b.WriteString(`<div class="sub">数据源：账号 JSON 中的 cookie → <code>/openapi/v1/magicubes/*</code>；缓存 60 秒</div>`)
 	b.WriteString(`<div class="cards" id="cards"></div>`)
-	b.WriteString(`<div style="margin-bottom:10px"><button id="ref">刷新</button></div>`)
+	b.WriteString(`<div style="margin-bottom:10px"><button id="ref">刷新</button><button id="refall" class="mini">全部续期</button></div>`)
 	b.WriteString(`<table><thead><tr><th>账号</th><th>站点</th><th>余额</th><th>今日+</th><th>今日-</th><th>模型</th><th>凭证</th><th>状态</th><th></th></tr></thead><tbody id="rows"></tbody></table>`)
 	b.WriteString(`<div class="foot" id="foot"></div>`)
 	b.WriteString(`</div><script>`)
@@ -79,6 +79,18 @@ document.addEventListener('click', async e => {
   } catch (err) { b.textContent = '错误'; }
   b.disabled = false;
 });
+document.getElementById('refall').onclick = async () => {
+  const b = document.getElementById('refall');
+  b.disabled = true; b.textContent = '续期中…';
+  try {
+    const r = await fetch(location.pathname.replace(/\/$/,'') + '/refreshall', {method:'POST'});
+    const j = await r.json();
+    const ok = (j.results||[]).filter(x=>x.ok).length;
+    b.textContent = '成功 ' + ok + '/' + (j.results||[]).length;
+    setTimeout(()=>{ b.textContent='全部续期'; load(); }, 1500);
+  } catch(e) { b.textContent = '失败'; }
+  b.disabled = false;
+};
 document.getElementById('ref').onclick = async e => { e.target.disabled=true; await load(); e.target.disabled=false; };
 load();
 `)

@@ -81,6 +81,32 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.3.0 配置与批量续期
+
+```yaml
+plugins:
+  enabled: true
+  configs:
+    ms-token-usage:
+      enabled: true
+      priority: 120
+      accounts_file: "~/.cli-proxy-api/modelscope-accounts.json"
+      refresh_seconds: 60      # 额度缓存秒数
+      concurrency: 6           # 并发采集数
+      auto_refresh: false      # 预留：采集时自动续期失效 cookie
+```
+
+新增接口：
+
+| 路径 | 作用 |
+|---|---|
+| `POST .../refresh?name=<账号>` | 单号续期（邮箱+密码重登，写回 cookie） |
+| `POST .../refreshall` | 全部账号续期，返回 `{ok,results:[{name,ok,err}]}` |
+
+面板右上角新增「全部续期」按钮。
+
+`accounts_file` 支持 `~/` 展开；配置变更会立即清缓存。
+
 ## v0.2.0 三项增强
 
 | 问题 | 处理 |
