@@ -81,6 +81,28 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v1.3.0 OAuth 全链路自动（登录 → 令牌 → 凭证 → 配置 → 下游可用）
+
+```
+用户点 OAuth 登录
+  → 官方授权页（scope: openid profile api-inference）
+  → 回调 /callback?code=…&state=…
+  → POST /oauth/token 换 access_token（JWT，含 api-inference 权限）
+  → host.auth.save 落凭证（api_key + 38 个模型）
+  → 自动改写 config.yaml 里 provider 的 keys[0].api-key
+     （CPA 有文件监听，改完即时生效）
+  → 下游 /v1/models + /v1/chat/completions 直接可用
+```
+
+关键点：
+
+| 项 | 说明 |
+|---|---|
+| scope | 必须含 **`api-inference`**，否则推理 401（额度接口仍可用） |
+| 凭证 token | OAuth access_token 是 JWT，`ms_oauth_…` 前缀 |
+| 路由 | CPA 对 openai-compatibility 用 **config 里的 keys**，不是凭证的 api_key → 所以必须同步写回 config |
+| 配置写入 | 插件与 CPA 同进程同 cwd，直接改 `./config.yaml`，备份 `.bak` |
+
 ## v0.8.0 配额管理（三档额度）已打通
 
 能力声明 `quota_provider: true`（这才是 CPA 认的标志，不是 `supports_quota`），

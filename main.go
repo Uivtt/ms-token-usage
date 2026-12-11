@@ -56,6 +56,7 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
+	"strconv"
 	"net/http/cookiejar"
 	"net/url"
 	"crypto/rand"
@@ -79,7 +80,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.8.0"
+	pluginVer  = "1.3.0"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -95,6 +96,14 @@ type pluginCfg struct {
 	RefreshSeconds int    `json:"refresh_seconds"`
 	Concurrency    int    `json:"concurrency"`
 	AutoRefresh    bool   `json:"auto_refresh"`
+	OAuthClientID  string `json:"oauth_client_id"`
+	OAuthSecret    string `json:"oauth_client_secret"`
+	OAuthRedirect  string `json:"oauth_redirect_uri"`
+	PreferPublic   bool   `json:"oauth_prefer_public"`
+	OAuthSite      string `json:"oauth_site"`
+	OAuthScope     string `json:"oauth_scope"`
+	ClientIDCN     string `json:"oauth_client_id_cn"`
+	SecretCN       string `json:"oauth_client_secret_cn"`
 }
 
 // ── 插件协议信封 ────────────────────────────────────────────────
@@ -246,7 +255,15 @@ func metadataJSON() string {
 		`{"Name":"账号文件","Key":"accounts_file","Type":"string","Description":"mspool 导出 JSON 路径，留空用默认 ~/.cli-proxy-api/modelscope-accounts.json"},` +
 		`{"Name":"刷新秒数","Key":"refresh_seconds","Type":"number","Description":"额度缓存秒数，默认 60"},` +
 		`{"Name":"并发数","Key":"concurrency","Type":"number","Description":"并发采集账号数，默认 6"},` +
-		`{"Name":"自动续期","Key":"auto_refresh","Type":"bool","Description":"采集时对 cookie 失效的号自动重登一次"}` +
+		`{"Name":"自动续期","Key":"auto_refresh","Type":"bool","Description":"采集时对 cookie 失效的号自动重登一次"},` +
+		`{"Name":"OAuth Client ID","Key":"oauth_client_id","Type":"string","Description":"ModelScope 个人设置里创建的 OAuth 应用 client_id"},` +
+		`{"Name":"OAuth Client Secret","Key":"oauth_client_secret","Type":"string","Description":"OAuth 应用密钥"},` +
+		`{"Name":"OAuth 回调地址","Key":"oauth_redirect_uri","Type":"string","Description":"可填多条，用 ; 分隔（本地 + 公网）"},` +
+		`{"Name":"优先公网回调","Key":"oauth_prefer_public","Type":"bool","Description":"true 时授权用 https://yizutt.xyz/… 那条，false 用本地 127.0.0.1"},` +
+		`{"Name":"OAuth 站点","Key":"oauth_site","Type":"string","Description":"intl（modelscope.ai）或 cn（modelscope.cn），默认 intl"},` +
+		`{"Name":"国内 Client ID","Key":"oauth_client_id_cn","Type":"string","Description":"modelscope.cn 的 OAuth 应用 client_id"},` +
+		`{"Name":"国内 Client Secret","Key":"oauth_client_secret_cn","Type":"string","Description":"modelscope.cn 的 OAuth 应用 client_secret"},` +
+		`{"Name":"OAuth 范围","Key":"oauth_scope","Type":"string","Description":"默认 openid profile api-inference（api-inference 才能调推理）"}` +
 		`]}`
 }
 
@@ -255,6 +272,9 @@ func applyConfig(body []byte) {
 	if len(body) == 0 {
 		return
 	}
+	regMu.Lock()
+	regLastRaw = string(body)
+	regMu.Unlock()
 	var wrap struct {
 		Config pluginCfg `json:"config"`
 	}
@@ -265,6 +285,18 @@ func applyConfig(body []byte) {
 	if next.RefreshSeconds == 0 && next.AccountsFile == "" {
 		next = flat
 	}
+	// CPA 实际投递的是 config_yaml（base64 的 YAML），优先用它
+	var wrapYAML struct {
+		ConfigYAML string `json:"config_yaml"`
+	}
+	_ = json.Unmarshal(body, &wrapYAML)
+	if wrapYAML.ConfigYAML != "" {
+		if raw, err := base64.StdEncoding.DecodeString(wrapYAML.ConfigYAML); err == nil {
+			if parsed := parseFlatYAML(string(raw)); parsed != nil {
+				next = *parsed
+			}
+		}
+	}
 	cfgMu.Lock()
 	cfg = next
 	if next.RefreshSeconds > 0 {
@@ -274,6 +306,60 @@ func applyConfig(body []byte) {
 	mu.Lock()
 	cache = nil
 	mu.Unlock()
+}
+
+// parseFlatYAML 解析插件配置的扁平 key: value（CPA 传过来的是 YAML 文本）
+func parseFlatYAML(text string) *pluginCfg {
+	c := pluginCfg{}
+	found := false
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		i := strings.Index(line, ":")
+		if i <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:i])
+		v := strings.TrimSpace(line[i+1:])
+		v = strings.Trim(v, "\"'")
+		switch k {
+		case "accounts_file":
+			c.AccountsFile = v
+		case "refresh_seconds":
+			if n, err := strconv.Atoi(v); err == nil {
+				c.RefreshSeconds = n
+			}
+		case "concurrency":
+			if n, err := strconv.Atoi(v); err == nil {
+				c.Concurrency = n
+			}
+		case "auto_refresh":
+			c.AutoRefresh = v == "true"
+		case "oauth_client_id":
+			c.OAuthClientID = v
+		case "oauth_client_secret":
+			c.OAuthSecret = v
+		case "oauth_client_id_cn":
+			c.ClientIDCN = v
+		case "oauth_client_secret_cn":
+			c.SecretCN = v
+		case "oauth_site":
+			c.OAuthSite = v
+		case "oauth_redirect_uri":
+			c.OAuthRedirect = v
+		case "oauth_prefer_public":
+			c.PreferPublic = v == "true"
+		default:
+			continue
+		}
+		found = true
+	}
+	if !found {
+		return nil
+	}
+	return &c
 }
 
 func currentCfg() pluginCfg {
@@ -292,6 +378,7 @@ func handleMethod(method string, body []byte) ([]byte, error) {
 		return okEnvelope(`{"resources":[` +
 			`{"Path":"/panel","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
 			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"},` +
+			`{"Path":"/callback","Menu":"OAuth 回调","Description":"官方授权回执落点"},` +
 			`{"Path":"/save","Menu":"导入凭证","Description":"直接写入一条凭证（调试）"},` +
 			`{"Path":"/login","Menu":"ModelScope 登录","Description":"OAuth 登录页：邮箱+密码换取凭证"},` +
 			`{"Path":"/debug","Menu":"诊断","Description":"宿主 API 原始返回"}` +
@@ -354,6 +441,94 @@ func handleManagement(req managementRequest) ([]byte, error) {
 	}
 	if path == "" || path == "/" || strings.Contains(path, "/panel") {
 		return jsonResource(200, "text/html; charset=utf-8", []byte(dashboardHTML()))
+	}
+	if strings.Contains(path, "/callback") {
+		q := func(k string) string {
+			if req.Query != nil {
+				if v, ok := req.Query[k]; ok && len(v) > 0 {
+					return v[0]
+				}
+			}
+			return ""
+		}
+		code, state, errMsg := q("code"), q("state"), q("error")
+		if errMsg != "" {
+			page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px"><h2>授权失败</h2><p>%s</p></body>`, errMsg)
+			return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+		}
+		if code == "" {
+			return jsonResource(400, "text/html; charset=utf-8", []byte(`<h2>缺少 code</h2>`))
+		}
+		tok, err := exchangeCode(code, state)
+		if err != nil {
+			setCbLast(state, len(code), err.Error(), 0)
+			page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px"><h2>换取令牌失败</h2><p style="color:#dc2626">%s</p></body>`, err.Error())
+			return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+		}
+		setCbLast(state, len(code), "", len(tok))
+		// 直接落盘：不依赖 CPA 的 oauth 轮询窗口（用户操作慢时轮询早就结束了）
+		credDir := map[string]any{
+			"type":     "openai-compatibility",
+			"base_url": "https://api-inference.modelscope.ai/v1",
+			"api_key":  tok,
+			"meta":     map[string]any{"site": "intl", "token": tok, "username": "modelscope-oauth"},
+		}
+		if ids := fetchModelIDs("https://api-inference.modelscope.ai/v1", tok); len(ids) > 0 {
+			ms := make([]map[string]any, 0, len(ids))
+			for _, id := range ids {
+				ms = append(ms, map[string]any{"name": id, "alias": id})
+			}
+			credDir["models"] = ms
+		}
+		fname := fmt.Sprintf("ms-modelscope-oauth-%s.json", time.Now().Format("0102-150405"))
+		payload, _ := json.Marshal(map[string]any{"name": fname, "json": credDir})
+		rc, raw := rawHostCall("host.auth.save", payload)
+		setCbSave(rc, raw, fname)
+		if err := syncProviderKey(tok); err != nil {
+			setCfgSync(err.Error())
+		} else {
+			setCfgSync("ok")
+		}
+		st := getLoginState(state)
+		if st == nil {
+			// 状态丢了（CPA 重启/换实例）也要能落库：补一个
+			st = &loginState{state: state, expires: time.Now().Add(30 * time.Minute)}
+			loginMu.Lock()
+			loginStates[state] = st
+			loginMu.Unlock()
+		}
+		if st != nil {
+			st.mu.Lock()
+			st.cred = map[string]any{
+				"type":     "openai-compatibility",
+				"base_url": "https://api-inference.modelscope.ai/v1",
+				"api_key":  tok,
+				"meta":     map[string]any{"site": "intl", "token": tok, "username": "modelscope-oauth"},
+			}
+			if ids := fetchModelIDs("https://api-inference.modelscope.ai/v1", tok); len(ids) > 0 {
+				ms := make([]map[string]any, 0, len(ids))
+				for _, id := range ids {
+					ms = append(ms, map[string]any{"name": id, "alias": id})
+				}
+				st.cred["models"] = ms
+			}
+			st.done = true
+			st.mu.Unlock()
+		}
+		back := "http://127.0.0.1:2222/management.html#/auth-files"
+		page := `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>授权成功</title>
+<style>body{font:14px/1.7 system-ui;margin:0;padding:32px 24px;background:#f5f7fa;color:#0f172a;text-align:center}
+.card{max-width:420px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px 20px}
+h2{margin:0 0 8px;font-size:18px;color:#16a34a}p{color:#64748b;margin:0 0 20px}
+a.btn{display:inline-block;padding:10px 18px;border-radius:9px;background:#2563eb;color:#fff;text-decoration:none}
+small{display:block;margin-top:14px;color:#94a3b8}</style></head><body>
+<div class="card"><h2>授权成功</h2><p>凭证已写入 CLI Proxy API，2 秒后自动返回。</p>
+<a class="btn" href="` + back + `">立即返回 CLI Proxy API</a>
+<small>如果没有自动跳转，点上面的按钮</small></div>
+<script>setTimeout(function(){location.href="` + back + `"},2000)</script>
+</body></html>`
+		return jsonResource(200, "text/html; charset=utf-8", []byte(page))
 	}
 	if strings.Contains(path, "/login") {
 		qEmail, qPwd, qSite, qState := "", "", "", ""
@@ -468,7 +643,15 @@ button{margin-top:16px;width:100%%;padding:10px;border:0;border-radius:8px;backg
 		}
 		payload, _ := json.Marshal(map[string]any{"name": fileName, "json": cred})
 		rc, raw := rawHostCall("host.auth.save", payload)
-		out, _ := json.Marshal(map[string]any{"rc": rc, "raw": raw, "name": name})
+		cfgMsg := "skip"
+		if token != "" {
+			if err := syncProviderKey(token); err != nil {
+				cfgMsg = err.Error()
+			} else {
+				cfgMsg = "ok"
+			}
+		}
+		out, _ := json.Marshal(map[string]any{"rc": rc, "raw": raw, "name": name, "configKey": cfgMsg})
 		return jsonResource(200, "application/json", out)
 	}
 	if strings.Contains(path, "/debug") {
@@ -486,7 +669,24 @@ button{margin-top:16px;width:100%%;padding:10px;border:0;border-radius:8px;backg
 			}
 			return s
 		}
+		c := currentCfg()
+		mask := func(v string) string {
+			if len(v) <= 6 {
+				return v
+			}
+			return v[:4] + "…" + v[len(v)-4:]
+		}
 		out, _ := json.Marshal(map[string]any{
+			"cfg": map[string]any{
+				"clientId": mask(c.OAuthClientID), "secret": mask(c.OAuthSecret),
+				"clientIdCN": mask(c.ClientIDCN), "site": c.OAuthSite,
+				"redirect": c.OAuthRedirect, "preferPublic": c.PreferPublic,
+				"accountsFile": c.AccountsFile,
+			},
+			"rawRegister": lastRegisterBody(200),
+			"lastCallback": getCbLast(),
+			"lastSave":     cbSave,
+			"configSync":   cfgSync,
 			"hostReady": hostReady, "files": len(files), "sample": sample,
 			"listRc": rc1, "listRaw": clip(raw1),
 			"getRc": rc2, "getRaw": clip(raw2),
@@ -892,6 +1092,56 @@ func fetchAccount(e poolEntry) accountView {
 	return v
 }
 
+var (
+	regMu      sync.Mutex
+	regLastRaw string
+	cbMu       sync.Mutex
+	cbLast     = map[string]any{"state": "", "codeLen": 0, "err": "none yet", "tokenLen": 0}
+)
+
+var (
+	cbSave   = map[string]any{"rc": -1, "raw": "none", "file": ""}
+	cfgSync  = "none"
+	cfgSyncM sync.Mutex
+)
+
+func setCfgSync(v string) {
+	cfgSyncM.Lock()
+	cfgSync = v
+	cfgSyncM.Unlock()
+}
+
+func setCbSave(rc int, raw, file string) {
+	cbMu.Lock()
+	cbSave = map[string]any{"rc": rc, "raw": trim(raw, 200), "file": file}
+	cbMu.Unlock()
+}
+
+func setCbLast(state string, codeLen int, errMsg string, tokenLen int) {
+	cbMu.Lock()
+	cbLast = map[string]any{"state": state, "codeLen": codeLen, "err": errMsg, "tokenLen": tokenLen}
+	cbMu.Unlock()
+}
+
+func getCbLast() map[string]any {
+	cbMu.Lock()
+	defer cbMu.Unlock()
+	out := map[string]any{}
+	for k, v := range cbLast {
+		out[k] = v
+	}
+	return out
+}
+
+func lastRegisterBody(n int) string {
+	regMu.Lock()
+	defer regMu.Unlock()
+	if len(regLastRaw) > n {
+		return regLastRaw[:n] + "…"
+	}
+	return regLastRaw
+}
+
 // rawHostCall 原始调用，返回 rc 与响应字节，供 /debug 用
 func rawHostCall(method string, payload []byte) (int, string) {
 	if !hostReady {
@@ -1247,6 +1497,105 @@ func quotaFetchJSON(authIndex, name string) string {
 	return string(raw)
 }
 
+// autoToken 用登录后的 cookie 自动获取（或创建）ModelScope 访问令牌
+func autoToken(host, cookie, email string) string {
+	if ts := listTokens(host, cookie); len(ts) > 0 {
+		return ts[0]
+	}
+	return createToken(host, cookie, email)
+}
+
+func listTokens(host, cookie string) []string {
+	client := &http.Client{Timeout: httpTO}
+	req, _ := http.NewRequest("GET", "https://"+host+"/api/v1/users/tokens", nil)
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Referer", "https://"+host+"/my/settings/tokens")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	// 响应里令牌字段名不固定，逐个候选抓
+	var out []string
+	var probe any
+	if json.Unmarshal(raw, &probe) != nil {
+		return nil
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for _, k := range []string{"token", "access_token", "accessToken", "value", "api_key"} {
+				if sv, ok := t[k].(string); ok && strings.HasPrefix(sv, "ms-") {
+					out = append(out, sv)
+					return
+				}
+			}
+			for _, vv := range t {
+				walk(vv)
+			}
+		case []any:
+			for _, vv := range t {
+				walk(vv)
+			}
+		}
+	}
+	walk(probe)
+	return out
+}
+
+func createToken(host, cookie, email string) string {
+	client := &http.Client{Timeout: httpTO}
+	name := "cli-proxy-api"
+	if email != "" {
+		name = "cpa-" + strings.SplitN(email, "@", 2)[0]
+	}
+	body, _ := json.Marshal(map[string]any{"name": name, "description": "created by CLIProxyAPI plugin"})
+	req, _ := http.NewRequest("POST", "https://"+host+"/api/v1/users/tokens", strings.NewReader(string(body)))
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", "https://"+host+"/my/settings/tokens")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if ts := extractMsToken(string(raw)); ts != "" {
+		return ts
+	}
+	// 创建失败就再列一次（可能站点要求页面创建）
+	if ts := listTokens(host, cookie); len(ts) > 0 {
+		return ts[0]
+	}
+	return ""
+}
+
+func extractMsToken(s string) string {
+	i := strings.Index(s, "ms-")
+	for i >= 0 {
+		j := i + 3
+		for j < len(s) {
+			c := s[j]
+			if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '-' {
+				j++
+				continue
+			}
+			break
+		}
+		if j-i >= 20 {
+			return s[i:j]
+		}
+		i = strings.Index(s[i+3:], "ms-")
+		if i >= 0 {
+			i += 3
+		}
+	}
+	return ""
+}
+
 // ruleCaps 从 earn/rules 读出每日额度与签到额度的上限
 func ruleCaps(host, token string) ([2]int, bool) {
 	var caps [2]int
@@ -1434,9 +1783,159 @@ func newLoginState() *loginState {
 }
 
 func (s *loginState) url() string {
-	home, _ := os.UserHomeDir()
-	_ = home
-	return "/v0/resource/plugins/" + pluginID + "/login?state=" + s.state
+	c := currentCfg()
+	redirect := c.OAuthRedirect
+	if redirect == "" {
+		redirect = "http://127.0.0.1:2222/v0/resource/plugins/" + pluginID + "/callback"
+	}
+	if strings.TrimSpace(c.OAuthClientID) == "" {
+		// 未配置 OAuth 应用时退回插件自带登录页
+		return "/v0/resource/plugins/" + pluginID + "/login?state=" + s.state
+	}
+	cid, _ := oauthPair(c)
+	host := oauthHost(c)
+	q := url.Values{}
+	q.Set("client_id", cid)
+	q.Set("redirect_uri", pickRedirect(c))
+	q.Set("response_type", "code")
+	// 官方 scope：openid profile api-inference（api-inference 才能调推理）
+	sc := strings.TrimSpace(c.OAuthScope)
+	if sc == "" {
+		sc = "openid profile api-inference"
+	}
+	q.Set("scope", sc)
+	q.Set("state", s.state)
+	return "https://" + host + "/oauth/authorize?" + q.Encode()
+}
+
+// exchangeCode 用官方 /oauth/token 换取访问令牌（OAuth 授权码模式）
+// syncProviderKey 把新 token 写进 CPA 配置里的 provider keys，并让文件监听重载
+// 插件与 CPA 同进程、同工作目录（/opt/cliproxyapi），直接改 ./config.yaml
+func syncProviderKey(token string) error {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return fmt.Errorf("token 为空")
+	}
+	path := os.Getenv("CLIPROXY_CONFIG")
+	if path == "" {
+		path = "config.yaml"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	src := string(raw)
+	idx := strings.Index(src, `name: "modelscope"`)
+	if idx < 0 {
+		return fmt.Errorf("配置里没有 name: \"modelscope\" 的 provider")
+	}
+	rest := src[idx:]
+	k := strings.Index(rest, "- api-key:")
+	if k < 0 {
+		return fmt.Errorf("provider 下没有 keys")
+	}
+	abs := idx + k
+	lineEnd := strings.Index(src[abs:], "\n")
+	if lineEnd < 0 {
+		return fmt.Errorf("格式异常")
+	}
+	lineEnd += abs
+	newLine := "- api-key: \"" + token + "\""
+	out := src[:abs] + newLine + src[lineEnd:]
+	_ = os.WriteFile(path+".bak", raw, 0o600)
+	return os.WriteFile(path, []byte(out), 0o600)
+}
+
+// pickRedirect 从配置里选回调地址（支持 "本地;公网" 两条）
+func pickRedirect(c pluginCfg) string {
+	local := "http://127.0.0.1:2222/v0/resource/plugins/" + pluginID + "/callback"
+	public := "https://yizutt.xyz/v0/resource/plugins/" + pluginID + "/callback"
+	raw := strings.TrimSpace(c.OAuthRedirect)
+	if raw == "" {
+		if c.PreferPublic {
+			return public
+		}
+		return local
+	}
+	parts := []string{}
+	for _, p := range strings.Split(raw, ";") {
+		if v := strings.TrimSpace(p); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	if len(parts) == 0 {
+		return local
+	}
+	if c.PreferPublic {
+		for _, p := range parts {
+			if strings.HasPrefix(p, "https://") {
+				return p
+			}
+		}
+	}
+	for _, p := range parts {
+		if strings.Contains(p, "127.0.0.1") || strings.Contains(p, "localhost") {
+			return p
+		}
+	}
+	return parts[0]
+}
+
+// oauthPair 按 oauth_site 取对应站点的 client_id/secret
+func oauthPair(c pluginCfg) (string, string) {
+	if strings.EqualFold(strings.TrimSpace(c.OAuthSite), "cn") {
+		if c.ClientIDCN != "" {
+			return c.ClientIDCN, c.SecretCN
+		}
+	}
+	return c.OAuthClientID, c.OAuthSecret
+}
+
+func oauthHost(c pluginCfg) string {
+	if strings.EqualFold(strings.TrimSpace(c.OAuthSite), "cn") && c.ClientIDCN != "" {
+		return "modelscope.cn"
+	}
+	return "modelscope.ai"
+}
+
+func exchangeCode(code, state string) (string, error) {
+	c := currentCfg()
+	redirect := pickRedirect(c)
+	form := url.Values{}
+	cid, sec := oauthPair(c)
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("client_id", cid)
+	if sec != "" {
+		form.Set("client_secret", sec)
+	}
+	form.Set("redirect_uri", redirect)
+	client := &http.Client{Timeout: httpTO}
+	req, _ := http.NewRequest("POST", "https://"+oauthHost(c)+"/oauth/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", fmt.Errorf("token 响应无法解析: %s", trim(string(raw), 120))
+	}
+	if e, ok := out["error"].(string); ok && e != "" {
+		return "", fmt.Errorf("%s: %v", e, out["error_description"])
+	}
+	for _, k := range []string{"access_token", "token", "api_key"} {
+		if v, ok := out[k].(string); ok && v != "" {
+			return v, nil
+		}
+	}
+	if t := extractMsToken(string(raw)); t != "" {
+		return t, nil
+	}
+	return "", fmt.Errorf("响应里没有 access_token: %s", trim(string(raw), 120))
 }
 
 func getLoginState(state string) *loginState {
@@ -1474,6 +1973,12 @@ func loginSubmitToken(state, email, password, token, site string) error {
 	}
 	// 取站点模型目录（写进凭证，插件同时通过 model.static 提供）
 	ids := fetchModelIDs(base, "")
+	// 自动获取 token：登录拿到的 cookie 可以直接列/建访问令牌，无需用户手动粘
+	if token == "" && ck != "" {
+		if t := autoToken(host, ck, email); t != "" {
+			token = t
+		}
+	}
 	cred := map[string]any{
 		"type":     "openai-compatibility",
 		"base_url": base,
@@ -1513,6 +2018,16 @@ func pollLogin(state string) string {
 func authJSON(email string, cred map[string]any) string {
 	raw, _ := json.Marshal(cred)
 	id := strings.ReplaceAll(email, "@", "-")
+	if strings.TrimSpace(id) == "" {
+		if u, ok := cred["meta"].(map[string]any); ok {
+			if s2, ok2 := u["username"].(string); ok2 && s2 != "" {
+				id = s2
+			}
+		}
+	}
+	if strings.TrimSpace(id) == "" {
+		id = "oauth-" + strconv.FormatInt(time.Now().Unix(), 36)
+	}
 	return fmt.Sprintf(`{"Provider":"modelscope","ID":%q,"FileName":%q,"Label":"ModelScope %s","StorageJSON":%q,"Metadata":{"type":"openai-compatibility","site":"%s"}}`,
 		id, "ms-modelscope-"+id+".json", email, base64.StdEncoding.EncodeToString(raw), cred["base_url"])
 }
