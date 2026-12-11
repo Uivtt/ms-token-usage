@@ -80,7 +80,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "1.3.0"
+	pluginVer  = "1.4.1"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -1100,7 +1100,9 @@ var (
 )
 
 var (
-	cbSave   = map[string]any{"rc": -1, "raw": "none", "file": ""}
+	lastPoolSync time.Time
+	poolMu       sync.Mutex
+	cbSave       = map[string]any{"rc": -1, "raw": "none", "file": ""}
 	cfgSync  = "none"
 	cfgSyncM sync.Mutex
 )
@@ -1646,7 +1648,21 @@ func boolFrac(ok bool) float64 {
 	return 0
 }
 
+func maybeSyncPool() {
+	poolMu.Lock()
+	lastPoolSync = time.Now()
+	poolMu.Unlock()
+	if toks := gatherTokens(); len(toks) > 0 {
+		if err := syncProviderKeys(toks); err != nil {
+			setCfgSync("pool: " + err.Error())
+		} else {
+			setCfgSync(fmt.Sprintf("pool: %d keys", len(toks)))
+		}
+	}
+}
+
 func buildSummary() summaryView {
+	maybeSyncPool()
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -1809,6 +1825,80 @@ func (s *loginState) url() string {
 }
 
 // exchangeCode 用官方 /oauth/token 换取访问令牌（OAuth 授权码模式）
+// gatherTokens 汇总所有账号的 token（CPA 凭证 + 账号 JSON），用于 provider key 池
+func gatherTokens() []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[t] {
+			return
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	if list := accountsFromCPA(); len(list) > 0 {
+		for _, e := range list {
+			add(e.Token)
+		}
+	}
+	if list, _, err := loadAccounts(); err == nil {
+		for _, e := range list {
+			add(e.Token)
+		}
+	}
+	return out
+}
+
+// syncProviderKeys 把整池 token 写进 provider 的 keys（多 key 轮换，内容不变则跳过）
+func syncProviderKeys(tokens []string) error {
+	if len(tokens) == 0 {
+		return fmt.Errorf("没有可用 token")
+	}
+	if len(tokens) > 50 {
+		tokens = tokens[:50]
+	}
+	path := os.Getenv("CLIPROXY_CONFIG")
+	if path == "" {
+		path = "config.yaml"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	src := string(raw)
+	idx := strings.Index(src, `name: "modelscope"`)
+	if idx < 0 {
+		return fmt.Errorf("配置里没有 name: \"modelscope\" 的 provider")
+	}
+	k := strings.Index(src[idx:], "keys:")
+	if k < 0 {
+		return fmt.Errorf("provider 下没有 keys")
+	}
+	abs := idx + k // 指向 "keys:" 的 k
+	after := abs + len("keys:")
+	m := strings.Index(src[after:], "\n      models:")
+	if m < 0 {
+		return fmt.Errorf("keys 段没有终点")
+	}
+	blkEnd := after + m
+	old := src[abs:blkEnd]
+
+	var b strings.Builder
+	b.WriteString("keys:\n")
+	for _, t := range tokens {
+		b.WriteString("        - api-key: \"" + t + "\"\n")
+	}
+	b.WriteString("     ")
+	fresh := b.String()
+	if strings.TrimSpace(old) == strings.TrimSpace(fresh) {
+		return nil // 已经是这池子，不用改写
+	}
+	_ = os.WriteFile(path+".bak", raw, 0o600)
+	out := src[:abs] + fresh + src[blkEnd:]
+	return os.WriteFile(path, []byte(out), 0o600)
+}
+
 // syncProviderKey 把新 token 写进 CPA 配置里的 provider keys，并让文件监听重载
 // 插件与 CPA 同进程、同工作目录（/opt/cliproxyapi），直接改 ./config.yaml
 func syncProviderKey(token string) error {

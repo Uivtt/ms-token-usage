@@ -81,6 +81,22 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v1.4.1 账号池统一聚合
+
+面板/额度任一请求会触发一次聚合：
+
+```
+所有账号（CPA 凭证 + 账号 JSON）
+  → 去重 token
+  → 整体写入 config.yaml 里 provider 的 keys[]（最多 50 条，多 key 轮换）
+  → CPA 文件监听自动重载
+```
+
+实测：Manager 同步 31 个号 → 面板 `/summary` 触发聚合 → provider keys 变成 31 条 →
+`/v1/models` 38 个、`/v1/chat/completions` 200（Qwen3.8-27B 回「你好。」，Qwen4-35B-A3B 回「2」）。
+
+幂等：内容没变化不重写文件；写入前留 `config.yaml.bak`。
+
 ## v1.3.0 OAuth 全链路自动（登录 → 令牌 → 凭证 → 配置 → 下游可用）
 
 ```
