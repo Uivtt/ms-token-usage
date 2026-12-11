@@ -56,6 +56,7 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
+	"net/http/cookiejar"
 	"net/url"
 	"crypto/rand"
 	"encoding/hex"
@@ -78,7 +79,7 @@ import (
 const (
 	abiVersion = 1
 	pluginID   = "ms-token-usage"
-	pluginVer  = "0.6.0"
+	pluginVer  = "0.8.0"
 	repoURL    = "https://github.com/Uivtt/ms-token-usage"
 	httpTO     = 15 * time.Second
 )
@@ -286,11 +287,12 @@ func handleMethod(method string, body []byte) ([]byte, error) {
 	case "plugin.register", "plugin.reconfigure":
 		applyConfig(body)
 		return okEnvelope(`{"schema_version":1,"metadata":` + metadataJSON() +
-			`,"capabilities":{"management_api":true,"auth_provider":true,"model_provider":true,"supports_quota":true}}`)
+			`,"capabilities":{"management_api":true,"auth_provider":true,"model_provider":true,"quota_provider":true}}`)
 	case "management.register":
 		return okEnvelope(`{"resources":[` +
 			`{"Path":"/panel","Menu":"ModelScope 额度","Description":"账号额度面板：余额、今日收益、今日消耗"},` +
 			`{"Path":"/summary","Menu":"ModelScope 额度 JSON","Description":"同一份数据的 JSON 版本"},` +
+			`{"Path":"/save","Menu":"导入凭证","Description":"直接写入一条凭证（调试）"},` +
 			`{"Path":"/login","Menu":"ModelScope 登录","Description":"OAuth 登录页：邮箱+密码换取凭证"},` +
 			`{"Path":"/debug","Menu":"诊断","Description":"宿主 API 原始返回"}` +
 			`]}`)
@@ -364,11 +366,17 @@ func handleManagement(req managementRequest) ([]byte, error) {
 			}
 			qEmail, qPwd, qSite, qState = get("email"), get("password"), get("site"), get("state")
 		}
-		if qEmail != "" && qPwd != "" {
+		qToken := ""
+		if req.Query != nil {
+			if v, ok := req.Query["token"]; ok && len(v) > 0 {
+				qToken = v[0]
+			}
+		}
+		if qEmail != "" && (qPwd != "" || qToken != "") {
 			if qSite == "" {
 				qSite = "intl"
 			}
-			if err := loginSubmit(qState, qEmail, qPwd, qSite); err != nil {
+			if err := loginSubmitToken(qState, qEmail, qPwd, qToken, qSite); err != nil {
 				page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px"><h2>登录失败</h2><p style="color:#dc2626">%s</p></body>`, err.Error())
 				return jsonResource(200, "text/html; charset=utf-8", []byte(page))
 			}
@@ -389,7 +397,7 @@ func handleManagement(req managementRequest) ([]byte, error) {
 			if site == "" {
 				site = "intl"
 			}
-			if err := loginSubmit(state, email, pwd, site); err != nil {
+			if err := loginSubmitToken(state, email, pwd, form.Get("token"), site); err != nil {
 				page := fmt.Sprintf(`<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px">
 <h2>登录失败</h2><p style="color:#dc2626">%s</p><a href="javascript:history.back()">返回</a></body>`, err.Error())
 				return jsonResource(200, "text/html; charset=utf-8", []byte(page))
@@ -416,11 +424,52 @@ button{margin-top:16px;width:100%%;padding:10px;border:0;border-radius:8px;backg
 <form method="get"><input type="hidden" name="state" value="%s">
 <label>站点</label><select name="site"><option value="intl">modelscope.ai（国际）</option><option value="cn">modelscope.cn（国内）</option></select>
 <label>邮箱</label><input name="email" type="email" required placeholder="you@example.com">
-<label>密码</label><input name="password" type="password" required>
+<label>密码（登录用，可留空）</label><input name="password" type="password" placeholder="留空则只导入 token">
+<label>API Token（ms-xxx，额度查询必需）</label><input name="token" placeholder="在 modelscope.ai/my/settings/tokens 创建">
 <button type="submit">登录并导入</button></form>
 <div class="tip">插件用同一套登录接口换取 cookie，成功后自动把凭证写进 CLI Proxy API。</div>
 </div></body></html>`, state)
 		return jsonResource(200, "text/html; charset=utf-8", []byte(page))
+	}
+	if strings.Contains(path, "/save") {
+		q := func(k string) string {
+			if req.Query != nil {
+				if v, ok := req.Query[k]; ok && len(v) > 0 {
+					return v[0]
+				}
+			}
+			return ""
+		}
+		name := q("name")
+		token := q("token")
+		site := q("site")
+		if site == "" {
+			site = "intl"
+		}
+		base := "https://api-inference.modelscope.ai/v1"
+		if site == "cn" {
+			base = "https://api-inference.modelscope.cn/v1"
+		}
+		cred := map[string]any{
+			"type": "openai-compatibility", "base_url": base, "api_key": token,
+			"headers": map[string]any{"X-ModelScope-User": name},
+			"meta":    map[string]any{"site": site, "username": name, "token": token},
+		}
+		if ids := fetchModelIDs(base, token); len(ids) > 0 {
+			ms := make([]map[string]any, 0, len(ids))
+			for _, id := range ids {
+				ms = append(ms, map[string]any{"name": id, "alias": id})
+			}
+			cred["models"] = ms
+		}
+		fileName := name
+		if !strings.HasSuffix(fileName, ".json") {
+			fileName += ".json"
+		}
+		payload, _ := json.Marshal(map[string]any{"name": fileName, "json": cred})
+		rc, raw := rawHostCall("host.auth.save", payload)
+		out, _ := json.Marshal(map[string]any{"rc": rc, "raw": raw, "name": name})
+		return jsonResource(200, "application/json", out)
 	}
 	if strings.Contains(path, "/debug") {
 		files := cpaFiles()
@@ -687,16 +736,28 @@ func loginModelScope(host, email, pwd string) (string, error) {
 	if email == "" || pwd == "" {
 		return "", fmt.Errorf("缺邮箱或密码")
 	}
+	// 关键：先访问 /login 拿 acw_tc/csrf_session，再登录，否则拿不到 m_session_id/h_uid，
+	// 后续 openapi（额度查询）会 401。
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Timeout: httpTO, Jar: jar}
+	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	if req, err := http.NewRequest("GET", "https://"+host+"/login", nil); err == nil {
+		req.Header.Set("User-Agent", ua)
+		if resp, err := client.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}
 	body, _ := json.Marshal(map[string]any{
-		"email":         email,
-		"password":      rsaEncrypt(pwd),
-		"from_site":     "MaaS",
-		"callback_url":  "https://" + host + "/login",
+		"email":        email,
+		"password":     rsaEncrypt(pwd),
+		"from_site":    "MaaS",
+		"callback_url": "https://" + host + "/login",
 	})
-	client := &http.Client{Timeout: httpTO}
 	req, _ := http.NewRequest("POST", "https://"+host+"/api/v1/auth/loginRegister", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Referer", "https://"+host+"/login")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -706,8 +767,9 @@ func loginModelScope(host, email, pwd string) (string, error) {
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), "success") {
 		return "", fmt.Errorf("登录失败 HTTP %d: %s", resp.StatusCode, trim(string(raw), 80))
 	}
+	u, _ := url.Parse("https://" + host + "/")
 	var parts []string
-	for _, c := range resp.Cookies() {
+	for _, c := range jar.Cookies(u) {
 		parts = append(parts, c.Name+"="+c.Value)
 	}
 	if len(parts) == 0 {
@@ -753,7 +815,7 @@ func fetchAccount(e poolEntry) accountView {
 		v.NeedFix = "token 读不到模型"
 	}
 
-	if !v.HasCookie {
+	if !v.HasCookie && !v.HasToken {
 		if v.State == "" || v.State == "unknown" {
 			v.State = "no-cookie"
 		}
@@ -763,7 +825,13 @@ func fetchAccount(e poolEntry) accountView {
 	client := &http.Client{Timeout: httpTO}
 	get := func(path string) (map[string]any, error) {
 		req, _ := http.NewRequest("GET", "https://"+host+path, nil)
-		req.Header.Set("Cookie", e.Cookie)
+		// magicubes 接口支持 Bearer token 鉴权（实测），比 cookie 稳
+		if e.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+e.Token)
+		}
+		if e.Cookie != "" {
+			req.Header.Set("Cookie", e.Cookie)
+		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36")
 		req.Header.Set("Accept", "application/json")
 		resp, err := client.Do(req)
@@ -1022,7 +1090,47 @@ func cpaCredentialIndex() (map[string]bool, map[string]bool) {
 	return out, oauth
 }
 
-// quotaFetchJSON 给 CPA 额度管理页用的结构：groups[].buckets[].remainingFraction + summary[]
+var (
+	ckCacheMu sync.Mutex
+	ckCache   = map[string]string{}
+)
+
+// needRelogin 判断 cookie 是否够用：openapi 需要 m_session_id/h_uid
+func needRelogin(cookie string) bool {
+	if cookie == "" {
+		return true
+	}
+	return !strings.Contains(cookie, "m_session_id")
+}
+
+// ensureCookie 返回可用 cookie；必要时用邮箱+密码重登并缓存
+func ensureCookie(user, site, cookie, email, pwd string) string {
+	if !needRelogin(cookie) {
+		return cookie
+	}
+	if email == "" || pwd == "" {
+		return cookie
+	}
+	ckCacheMu.Lock()
+	if v, ok := ckCache[user]; ok && !needRelogin(v) {
+		ckCacheMu.Unlock()
+		return v
+	}
+	ckCacheMu.Unlock()
+	host := siteHost(site)
+	if ck, err := loginModelScope(host, email, pwd); err == nil && !needRelogin(ck) {
+		ckCacheMu.Lock()
+		ckCache[user] = ck
+		ckCacheMu.Unlock()
+		return ck
+	}
+	return cookie
+}
+
+// quotaFetchJSON 给 CPA 额度管理页：按站点 earn/rules 拆三档
+//   每日额度 = category_key=daily 的 amount 合计（200 登录 + 50 阿里云 = 250）
+//   签到额度 = 有 daily_cap 的互动类规则（2 × 20 = 40），消费先扣
+//   额外额度 = 总额度超出前两者之和的部分（有则显示）
 func quotaFetchJSON(authIndex, name string) string {
 	detail := authGet(name, authIndex)
 	if detail == nil {
@@ -1038,40 +1146,148 @@ func quotaFetchJSON(authIndex, name string) string {
 	user, _ := meta["username"].(string)
 	site, _ := meta["site"].(string)
 	cookie, _ := meta["cookie"].(string)
+	email, pwd := "", ""
+	if meta != nil {
+		email, _ = meta["email"].(string)
+		pwd, _ = meta["password"].(string)
+	}
 	token := firstStr(detail, "api_key", "apiKey", "api-key", "key")
 	if user == "" {
 		user = strings.TrimSuffix(name, ".json")
 	}
 	e := poolEntry{Username: user, Site: site, Token: token, Cookie: cookie}
+	if token == "" {
+		e.Cookie = ensureCookie(user, site, cookie, email, pwd)
+	}
 	v := fetchAccount(e)
 
-	// remainingFraction 表示"剩余比例"，余额按 400 当满分（ModelScope 日额度上限）
-	frac := 0.0
-	if v.Balance > 0 {
-		frac = float64(v.Balance) / 400.0
-		if frac > 1 {
-			frac = 1
+	host := siteHost(site)
+	dailyCap, checkinCap := 250, 40
+	if caps, ok := ruleCaps(host, e.Token); ok {
+		if caps[0] > 0 {
+			dailyCap = caps[0]
+		}
+		if caps[1] > 0 {
+			checkinCap = caps[1]
 		}
 	}
+
+	total := v.Balance
+	checkin := total
+	if checkin > checkinCap {
+		checkin = checkinCap
+	}
+	rest := total - checkin
+	daily := rest
+	if daily > dailyCap {
+		daily = dailyCap
+	}
+	extra := rest - daily
+
+	frac := func(remain, cap int) float64 {
+		if cap <= 0 {
+			return 0
+		}
+		f := float64(remain) / float64(cap)
+		if f > 1 {
+			f = 1
+		}
+		if f < 0 {
+			f = 0
+		}
+		return f
+	}
+
+	groups := []map[string]any{
+		{"displayName": "每日额度", "buckets": []map[string]any{{
+			"bucketId": "daily", "window": "daily",
+			"displayName":       fmt.Sprintf("%d/%d", daily, dailyCap),
+			"remainingFraction": frac(daily, dailyCap),
+		}}},
+		{"displayName": "签到额度", "buckets": []map[string]any{{
+			"bucketId": "checkin", "window": "daily",
+			"displayName":       fmt.Sprintf("%d/%d（先扣）", checkin, checkinCap),
+			"remainingFraction": frac(checkin, checkinCap),
+		}}},
+	}
+	if extra > 0 {
+		groups = append(groups, map[string]any{
+			"displayName": "额外额度",
+			"buckets": []map[string]any{{
+				"bucketId": "extra", "window": "total",
+				"displayName":       fmt.Sprintf("%d", extra),
+				"remainingFraction": 1,
+			}},
+		})
+	}
+
+	summary := []map[string]any{
+		{"key": "daily", "label": "每日额度", "value": daily, "format": "number", "unit": fmt.Sprintf("/%d", dailyCap)},
+		{"key": "checkin", "label": "签到额度", "value": checkin, "format": "number", "unit": fmt.Sprintf("/%d", checkinCap)},
+	}
+	if extra > 0 {
+		summary = append(summary, map[string]any{"key": "extra", "label": "额外额度", "value": extra, "format": "number"})
+	}
+	summary = append(summary,
+		map[string]any{"key": "total", "label": "总额度", "value": total, "format": "number"},
+		map[string]any{"key": "today_earned", "label": "今日收益", "value": v.TodayEarn, "format": "number"},
+		map[string]any{"key": "today_spent", "label": "今日消耗", "value": v.TodayCost, "format": "number"},
+	)
+
 	out := map[string]any{
-		"subscription": map[string]any{"plan": "Free", "tierName": "ModelScope"},
-		"groups": []map[string]any{{
-			"displayName": "ModelScope 额度",
-			"buckets": []map[string]any{
-				{"bucketId": "balance", "displayName": "余额", "remainingFraction": frac},
-				{"bucketId": "today_earned", "displayName": "今日收益", "remainingFraction": boolFrac(v.TodayEarn > 0)},
-				{"bucketId": "today_spent", "displayName": "今日消耗", "remainingFraction": boolFrac(v.TodayCost > 0)},
-			},
-		}},
-		"summary": []map[string]any{
-			{"key": "balance", "label": "余额", "value": v.Balance, "format": "number"},
-			{"key": "today_earned", "label": "今日收益", "value": v.TodayEarn, "format": "number"},
-			{"key": "today_spent", "label": "今日消耗", "value": v.TodayCost, "format": "number"},
-			{"key": "models", "label": "可用模型", "value": v.Models, "format": "number"},
+		"debug": map[string]any{
+			"state": v.State, "err": v.Error, "site": site, "user": user,
+			"dailyCap": dailyCap, "checkinCap": checkinCap, "balance": total,
 		},
+		"subscription": map[string]any{"plan": "Free", "tierName": "ModelScope"},
+		"groups":       groups,
+		"summary":      summary,
 	}
 	raw, _ := json.Marshal(out)
 	return string(raw)
+}
+
+// ruleCaps 从 earn/rules 读出每日额度与签到额度的上限
+func ruleCaps(host, token string) ([2]int, bool) {
+	var caps [2]int
+	client := &http.Client{Timeout: httpTO}
+	req, _ := http.NewRequest("GET", "https://"+host+"/openapi/v1/magicubes/earn/rules", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return caps, false
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Data []struct {
+			RuleKey   string `json:"rule_key"`
+			Category  string `json:"category_key"`
+			Amount    int    `json:"amount"`
+			DailyCap  int    `json:"daily_cap"`
+			ExpireDay int    `json:"expire_days"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Data) == 0 {
+		return caps, false
+	}
+	for _, r := range out.Data {
+		switch {
+		case r.Category == "daily":
+			// 每日额度：注册登录 200 + 绑定阿里云 50 = 250
+			caps[0] += r.Amount
+		case r.Category == "interaction" || r.RuleKey == "checkin" || r.RuleKey == "signin":
+			// 签到额度：互动类每日任务（收藏/喜欢 2×20 = 40），消费先扣
+			if r.DailyCap > 0 {
+				caps[1] += r.Amount * r.DailyCap
+			} else {
+				caps[1] += r.Amount
+			}
+		}
+	}
+	return caps, true
 }
 
 func boolFrac(ok bool) float64 {
@@ -1108,6 +1324,7 @@ func buildSummary() summaryView {
 	var mux sync.Mutex
 	sem := make(chan struct{}, 6)
 	for _, e := range entries {
+		e.Cookie = ensureCookie(e.Username, e.Site, e.Cookie, e.Email, e.Password)
 		wg.Add(1)
 		go func(e poolEntry) {
 			defer wg.Done()
@@ -1230,6 +1447,11 @@ func getLoginState(state string) *loginState {
 
 // loginSubmit 处理登录页表单：邮箱 + 密码 → RSA 登录 → 换取 cookie/token
 func loginSubmit(state, email, password, site string) error {
+	return loginSubmitToken(state, email, password, "", site)
+}
+
+// loginSubmitToken 允许只给 token（ModelScope 的 ms-xxx），跳过账号密码登录
+func loginSubmitToken(state, email, password, token, site string) error {
 	st := getLoginState(state)
 	if st == nil {
 		return fmt.Errorf("state 无效")
@@ -1237,10 +1459,14 @@ func loginSubmit(state, email, password, site string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	host := siteHost(site)
-	ck, err := loginModelScope(host, email, password)
-	if err != nil {
-		st.errMsg = err.Error()
-		return err
+	ck := ""
+	if password != "" {
+		var err error
+		ck, err = loginModelScope(host, email, password)
+		if err != nil && token == "" {
+			st.errMsg = err.Error()
+			return err
+		}
 	}
 	base := "https://api-inference.modelscope.ai/v1"
 	if host == "modelscope.cn" {
@@ -1251,9 +1477,9 @@ func loginSubmit(state, email, password, site string) error {
 	cred := map[string]any{
 		"type":     "openai-compatibility",
 		"base_url": base,
-		"api_key":  "",
+		"api_key":  token,
 		"headers":  map[string]any{"X-ModelScope-User": email},
-		"meta":     map[string]any{"site": site, "username": email, "cookie": ck, "password": password, "email": email},
+		"meta":     map[string]any{"site": site, "username": email, "cookie": ck, "password": password, "email": email, "token": token},
 	}
 	if len(ids) > 0 {
 		ms := make([]map[string]any, 0, len(ids))

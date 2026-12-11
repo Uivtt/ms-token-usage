@@ -81,6 +81,39 @@ JSON 结构：
 
 60 秒内存缓存；页面「刷新」会重新拉取。
 
+## v0.8.0 配额管理（三档额度）已打通
+
+能力声明 `quota_provider: true`（这才是 CPA 认的标志，不是 `supports_quota`），
+`/v8/management/plugins/ms-token-usage/quota` 返回：
+
+```
+每日额度  132 /250       ← category_key=daily 的规则合计（登录 200 + 绑定阿里云 50）
+签到额度   40 /40（先扣） ← 互动类规则 amount×daily_cap（收藏/喜欢 2×20）
+额外额度   （有则显示）    ← 总额度超出以上两者的部分
+总额度    172
+今日收益  290
+今日消耗  4846
+```
+
+数据来源：
+
+| 数据 | 接口 |
+|---|---|
+| 余额 | `GET {site}/openapi/v1/magicubes/balance` + `Authorization: Bearer ms-xxx` |
+| 额度规则 | `GET {site}/openapi/v1/magicubes/earn/rules` |
+| 消费/收益 | `GET {site}/openapi/v1/magicubes/transactions` |
+
+**关键发现**：magicubes 接口支持 **Bearer token 鉴权**（不需要 cookie），
+所以凭证里只要 `api_key` 就能查额度。
+
+### 登录页支持三种导入
+
+```
+邮箱+密码        → RSA 登录换 cookie（ModelScope 最近对直连登录返回 system error）
+邮箱+token       → 只写 token（额度查询用这个）
+直接 /save?name=&token=&site= → 走 host.auth.save 落盘
+```
+
 ## v0.6.0 做成"原版插件"：auth + model + panel
 
 能力声明：
